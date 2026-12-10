@@ -1099,6 +1099,21 @@ function _hmHistoryRegister(litElement) {
           }
         }
         for (const series of pane.series) {
+          if (Array.isArray(series.entities)) {
+            /* A summed curve has to follow every component: one renamed entity
+               would quietly drop that branch out of the total. */
+            let renamed = false;
+            series.entities = series.entities.map((id) => {
+              const resolved = resolveEntity(this._hass, id);
+              if (resolved !== id) renamed = true;
+              return resolved;
+            });
+            if (renamed) {
+              series.entity = series.entities[0];
+              changed = true;
+            }
+            continue;
+          }
           const resolved = resolveEntity(this._hass, series.entity);
           if (resolved !== series.entity) {
             series.entity = resolved;
@@ -1430,7 +1445,7 @@ function _hmHistoryRegister(litElement) {
          definition, so a second round trip would only risk the panes landing on
          different periods. */
       const ids = [...new Set(
-        this._panes.flatMap((pane) => pane.series.map((s) => s.entity)).filter(Boolean),
+        this._panes.flatMap((pane) => pane.series.flatMap((s) => this._seriesIds(s))),
       )];
       const { start, end } = this._window();
       const token = ++this._token;
@@ -1454,8 +1469,8 @@ function _hmHistoryRegister(litElement) {
           if (token !== this._token) return; // a newer request won
           period = candidate;
           rows = result;
-          const first = rows && rows[ids[0]];
-          if (Array.isArray(first) && first.length > 6) break;
+          const counts = ids.map((id) => (Array.isArray(rows && rows[id]) ? rows[id].length : 0));
+          if (counts.some((count) => count > 6)) break;
         }
 
         this._data = this._panes.map((pane) => this._build(rows || {}, period, pane));
@@ -1513,8 +1528,7 @@ function _hmHistoryRegister(litElement) {
       let slot = 0;
       for (const s of pane.series) {
         if (s.always) continue;
-        const live = this._hass.states[s.entity];
-        if (live && numOrNull(live.state) != null) reporting = slot + 1;
+        if (this._liveValue(s) != null) reporting = slot + 1;
         slot += 1;
       }
       return reporting > 0 ? reporting : null;
@@ -1580,6 +1594,36 @@ function _hmHistoryRegister(litElement) {
       }
       this._alias.delete(id);
       return null;
+    }
+
+    /**
+     * The statistics ids a series is drawn from.
+     *
+     * A plain curve has one `entity`.  A curve that is the **sum** of several
+     * measurements lists them in `entities` - the system PV curve is the PV
+     * ports plus both micro inverter branches, which the device reports as
+     * three separate numbers.  `entity` is then only the first component, used
+     * for the legend fallback and for the alias lookup.
+     */
+    _seriesIds(series) {
+      if (!series) return [];
+      if (Array.isArray(series.entities)) return series.entities.filter(Boolean);
+      return series.entity ? [series.entity] : [];
+    }
+
+    /** The series' value right now, summed when it is a multi entity curve. */
+    _liveValue(series) {
+      if (!this._hass) return null;
+      let total = 0;
+      let seen = false;
+      for (const id of this._seriesIds(series)) {
+        const state = this._hass.states[id];
+        const value = state ? numOrNull(state.state) : null;
+        if (value == null) continue;
+        seen = true;
+        total += value;
+      }
+      return seen ? total : null;
     }
 
     /**
@@ -1655,9 +1699,10 @@ function _hmHistoryRegister(litElement) {
            absent - the entity may well carry values from before the device was
            re-configured. */
         if (absent.has(i)) return;
-        const rows = result[s.entity];
-        const hasData = Array.isArray(rows)
-          && rows.some((row) => numOrNull(row.mean) != null);
+        const hasData = this._seriesIds(s).some((id) => {
+          const rows = result[id];
+          return Array.isArray(rows) && rows.some((row) => numOrNull(row.mean) != null);
+        });
         if (skipEmpty && !hasData) return;
         kept.push(s);
         srcIndex.push(i);
@@ -1674,28 +1719,36 @@ function _hmHistoryRegister(litElement) {
         : present.map((entry) => entry.i);
 
       const timeSet = new Set();
-      const bySeries = series.map((s) => {
+      /* One map per component: a single entity curve has one, a summed curve
+         has one per branch, added together below. */
+      const bySeries = series.map((s) => this._seriesIds(s).map((id) => {
         const map = new Map();
-        for (const row of (result[s.entity] || [])) {
+        for (const row of (result[id] || [])) {
           const t = num(row.start);
           map.set(t, row.mean == null ? null : num(row.mean));
           timeSet.add(t);
         }
         return map;
-      });
+      }));
 
       const times = [...timeSet].sort((a, b) => a - b);
       if (!times.length) {
         return { times, period, layers: [], max: 1, min: 0, values: [], series, srcIndex: indexMap };
       }
 
-      // Forward fill so a series that started later still has a value.
-      const values = bySeries.map((map) => {
-        let last = 0;
+      /* Forward fill so a series that started later still has a value.  A
+         summed curve is filled per component and then added, so one branch
+         missing a bucket does not dent the total. */
+      const values = bySeries.map((maps) => {
+        const last = maps.map(() => 0);
         return times.map((t) => {
-          const v = map.get(t);
-          if (v != null) last = v;
-          return last;
+          let sum = 0;
+          maps.forEach((map, i) => {
+            const v = map.get(t);
+            if (v != null) last[i] = v;
+            sum += last[i];
+          });
+          return sum;
         });
       });
 
@@ -1871,7 +1924,7 @@ function _hmHistoryRegister(litElement) {
       if (this._availKey === key || this._availPending === key) return;
 
       const ids = [...new Set(
-        (this._panes || []).flatMap((pane) => pane.series.map((s) => s.entity)).filter(Boolean),
+        (this._panes || []).flatMap((pane) => pane.series.flatMap((s) => this._seriesIds(s))),
       )];
       if (!ids.length) {
         this._availKey = key;

@@ -100,7 +100,15 @@ SHOW_SANKEY = True
 #     in practice it read as one more pack and made "which curve is a module?"
 #     ambiguous, so the pane drops it and is named after what it shows
 #     (各电池包电量).  The device total is still on the System page.
-TEMPLATE_VERSION = 22
+# 23: every history curve reads the **5 minute** twin entity instead of the 1 s
+#     one.  The recorder summarises a bucket with `mean`, and the day view's
+#     bucket is 5 minutes wide, so a 1 s series put dozens of samples in it: a
+#     battery that charged for half the bucket and discharged for the other half
+#     averaged out to ~0 W and the curve claimed the unit was idle (verified on
+#     LAS-280024180389, where one bucket held min -192 W / max +1103 W but a
+#     mean of 484 W).  Reading §44 / §45 puts about one sample per bucket.  The
+#     1 s entities keep feeding the live cards.
+TEMPLATE_VERSION = 23
 
 # Return values of ``async_create_device_dashboard``.
 RESULT_CREATED = "created"
@@ -204,13 +212,23 @@ def _series(
     name_zh: str,
     color: str,
     name_de: str | None = None,
+    entities: list[str] | None = None,
 ) -> dict[str, Any]:
-    """One curve of a history chart."""
-    return {
+    """One curve of a history chart.
+
+    ``entities`` makes the curve the **sum** of several measurements: the card
+    queries all of them and adds them per time bucket.  ``entity`` is then only
+    the first component - the id the legend falls back to and the one the card
+    keeps in sync when a device is renamed.
+    """
+    out: dict[str, Any] = {
         "entity": entity,
         "name": _label(name_en, name_zh, name_de),
         "color": color,
     }
+    if entities:
+        out["entities"] = entities
+    return out
 
 
 def _history(
@@ -307,15 +325,28 @@ def _power_series(
     This chart belongs to the System view, which describes the whole installation
     - this unit plus every slave it aggregates.  Every curve therefore comes from
     a ``system_*`` entity, i.e. the ``sys_*`` fields of the 1 s state or the
-    ``system/state`` snapshot.  The device level `pv_power` / `bat_power` /
+    ``system/state`` snapshot.
+
+    **Every series reads the ``_5_min`` twins**, i.e. §45 ``system/state`` rather
+    than §43 ``quick/state``.  The recorder summarises history with ``mean`` per
+    bucket, and the day view's bucket is 5 minutes wide: a 1 s series puts dozens
+    of samples in it, so a battery that charges for half the bucket and discharges
+    for the other half averages out to ~0 W and the curve claims the unit was
+    idle.  A 5 minute series puts about one sample per bucket, which is what the
+    chart draws.  The 1 s entities stay in place for the live cards, where a five
+    minute lag would be obvious - these twins exist only for the chart.  The device level `pv_power` / `bat_power` /
     `grid_on_power` look like the same numbers while every slave is idle and then
     silently disagree the moment one of them charges, which is exactly the
     confusion this page must not create.  The Device view keeps those.
 
-    Naming note: §37/§39 call ``sys_pv_p`` **系统离网微逆光伏功率** and
-    ``sys_pv2_p`` **系统并网微逆光伏功率** - the PV of micro inverters in the
-    network, not the storage units' own PV ports.  That is what the protocol
-    offers at system scope, so the chart draws those two branches as they are.
+    **PV is one curve again, but a sum.**  System scope splits production over
+    three fields - the storage units' DC inputs (§37 ``sys_pv_p``), the off-grid
+    port's own PV input (§43 ``sys_eps_pv_p``) and the grid-tied micro inverters
+    (§37 ``sys_pv2_p``) - so no single ``sys_*`` field is "the PV".  The curve
+    adds the three (see ``pv_components``), which is what the installation
+    actually produces; drawing them as separate curves made the page look like
+    two unrelated solar sites, and dropping the micro inverter branch lost real
+    production on an AC coupled unit.
 
     **With a grid meter the grid and the load are two different measurements**,
     so the combined curve is replaced by the two of them.  Which pair is drawn is
@@ -325,11 +356,14 @@ def _power_series(
     Without a meter ``sys_grid_p`` stays 0 - there is nothing measuring the grid,
     and ``sys_load_p`` carries the whole house consumption, which is the same
     number the device reports for its on-grid port.  The combined curve is
-    therefore ``system_load_power``, not ``system_grid_power``.
+    therefore the load, not ``system_grid_power``.  Both load curves are the same
+    three-way sum (see ``load_components``): the off-grid port's load and the
+    smart plug are measured separately on the device and left out of
+    ``sys_load_p``, so a curve showing only that field under-reported the house.
 
     **No per-model switch here.**  Even on an AC coupled unit (which has no MPPT
-    input of its own) this page can carry real PV: `sys_pv_p` is the PV of the
-    micro inverters in the *system*, so a 4020 AC that sits next to PV
+    input of its own) this page can carry real PV: the micro inverter branches
+    of the sum are the PV of the *system*, so a 4020 AC that sits next to PV
     micro inverters still reports production.  This is why the model only ever
     trims the Device and Control pages.
     """
@@ -337,37 +371,45 @@ def _power_series(
         "entity": _entity_id(dev_id, "energy_flow_today"),
         "attribute": "has_meter",
     }
-    # ``sys_pv2_p`` is published as 0 on every unit, even with no micro inverter
-    # attached, so it would be drawn as a flat line and add a legend entry that
-    # means nothing.  §32's ``has_solar2`` flag says whether the branch exists at
-    # all - the same flag the power-flow card uses for its PV2 node.
-    solar2 = {
-        "entity": _entity_id(dev_id, "energy_flow_today"),
-        "attribute": "has_solar2",
-    }
+    # The device reports the system's PV as three separate numbers: the storage
+    # units' own DC inputs (§45 ``pv_p``), what arrives on the off-grid port
+    # (§45 ``eps_pv_p``) and the grid-tied micro inverters (§45 ``pv2_p``).  One
+    # "PV power" curve for the installation is their sum, so the card adds the
+    # three statistics per bucket (``entities``).
+    pv_components = [
+        _entity_id(dev_id, "system_pv_power_5_min"),
+        _entity_id(dev_id, "system_eps_input_power_5_min"),
+        _entity_id(dev_id, "system_pv2_power_5_min"),
+    ]
     pv_series: list[dict[str, Any]] = [
         _series(
-            _entity_id(dev_id, "system_pv_power"),
+            pv_components[0],
             "PV power",
             "光伏功率",
             COLOR_PV,
             "PV-Leistung",
+            entities=pv_components,
         ),
-        {
-            **_series(
-                _entity_id(dev_id, "system_pv2_power"),
-                "PV2 power",
-                "光伏2功率",
-                COLOR_PV2,
-                "PV2-Leistung",
-            ),
-            "while": solar2,
-        },
+    ]
+    # The house consumption is measured on **two** AC ports and the device only
+    # folds one of them into `sys_load_p`.  Firmware (`GetGroupSecDataSys`):
+    #
+    #     plug = bat + pv - eps                  # on-grid AC port
+    #     load = grid + plug + pv2 - sp          # house, plug and eps excluded
+    #
+    # so the off-grid port's output (`sys_eps_p`, the backup loads) and the smart
+    # plug (`sys_sp_p`) have to be added back to get what the installation
+    # actually consumed.  The power-flow card adds only `sys_eps_p`: it draws the
+    # smart plug as a node of its own, and adding it there would count it twice.
+    load_components = [
+        _entity_id(dev_id, "system_load_power_5_min"),
+        _entity_id(dev_id, "system_smart_plug_power_5_min"),
+        _entity_id(dev_id, "system_eps_power_5_min"),
     ]
     return [
         *pv_series,
         _series(
-            _entity_id(dev_id, "system_battery_power"),
+            _entity_id(dev_id, "system_battery_power_5_min"),
             "Battery",
             "电池",
             COLOR_BATTERY,
@@ -375,7 +417,7 @@ def _power_series(
         ),
         {
             **_series(
-                _entity_id(dev_id, "system_grid_power"),
+                _entity_id(dev_id, "system_grid_power_5_min"),
                 "Grid",
                 "电网",
                 COLOR_GRID_PORT,
@@ -385,21 +427,23 @@ def _power_series(
         },
         {
             **_series(
-                _entity_id(dev_id, "system_load_power"),
+                load_components[0],
                 "Load",
                 "用电功率",
                 COLOR_LOAD,
                 "Last",
+                entities=load_components,
             ),
             "while": meter,
         },
         {
             **_series(
-                _entity_id(dev_id, "system_load_power"),
+                load_components[0],
                 grid_name_en,
                 grid_name_zh,
                 COLOR_GRID,
                 grid_name_de,
+                entities=load_components,
             ),
             "unless": meter,
         },
@@ -655,7 +699,7 @@ def build_dashboard_config(
                             ),
                             "series": [
                                 _series(
-                                    _entity_id(dev_id, "system_soc"),
+                                    _entity_id(dev_id, "system_soc_5_min"),
                                     "System SOC",
                                     "系统电量",
                                     COLOR_SOC,
@@ -765,7 +809,7 @@ def build_dashboard_config(
                     "各光伏端口功率",
                     [
                         _series(
-                            _entity_id(dev_id, f"pv{idx}_power"),
+                            _entity_id(dev_id, f"pv{idx}_power_5_min"),
                             f"PV{idx}",
                             f"光伏{idx}",
                             color,
@@ -799,28 +843,28 @@ def build_dashboard_config(
                         # 0 W all year, which is a legend entry that lies about
                         # the hardware.
                         *([_series(
-                            _entity_id(dev_id, "pv_power"),
+                            _entity_id(dev_id, "pv_power_5_min"),
                             "PV power",
                             "光伏功率",
                             COLOR_PV,
                             "PV-Leistung",
                         )] if has_pv else []),
                         _series(
-                            _entity_id(dev_id, "bat_power"),
+                            _entity_id(dev_id, "battery_power_5_min"),
                             "Battery",
                             "电池",
                             COLOR_BATTERY,
                             "Batterie",
                         ),
                         _series(
-                            _entity_id(dev_id, "grid_on_power"),
+                            _entity_id(dev_id, "grid_on_power_5_min"),
                             "Grid port",
                             "并网端口",
                             COLOR_GRID_PORT,
                             "Netzanschluss",
                         ),
                         _series(
-                            _entity_id(dev_id, "grid_off_power"),
+                            _entity_id(dev_id, "grid_off_power_5_min"),
                             "Off-grid port",
                             "离网端口",
                             COLOR_OFFGRID,
