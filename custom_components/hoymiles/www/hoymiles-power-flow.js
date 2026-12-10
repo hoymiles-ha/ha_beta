@@ -26,7 +26,9 @@
  * working offline on a Raspberry Pi.
  *
  * Data sources (plain entity states, no recorder required):
- *   system_pv_power (sys_pv_p)             PV1 production           [W]
+ *   system_pv_power (sys_pv_p)             PV1, PV ports of all units [W]
+ *   system_eps_input_power (sys_eps_pv_p)  PV1, off-grid port PV      [W]
+ *       PV1 node = sys_pv_p + sys_eps_pv_p, clamped at 0
  *   system_pv2_power (sys_pv2_p)           PV2 production           [W]
  *   system_battery_power                   battery, negative=charge [W]
  *   system_soc                             battery state of charge  [%]
@@ -1369,16 +1371,48 @@ function _hmPowerFlowRegister() {
 
     /** Collect everything the drawing needs in one pass. */
     _data() {
-      // The five branches the schematic draws all come from the 1 s
+      // Four of the five branches the schematic draws come from the 1 s
       // `quick/state` payload, i.e. the `system_*` entities the integration
-      // creates: pv1 = sys_pv_p, pv2 = sys_pv2_p, grid = sys_grid_p,
-      // lamp = sys_load_p, smart plug = sys_sp_p. `null` means the field is
-      // absent (a slave unit does not carry the system level values) and that
-      // node is left out.
-      const pv = this._read("system_pv_power", null);
+      // creates: pv2 = sys_pv2_p, grid = sys_grid_p, lamp = sys_load_p +
+      // sys_eps_p, smart plug = sys_sp_p. `null` means the field is absent (a
+      // slave unit does not carry the system level values) and that node is
+      // left out.
+      //
+      // **PV1 is a sum, not a single field.**  PV can enter the system in two
+      // places: on the units' PV ports (`sys_pv_p`, which the firmware builds
+      // from `HmGetPvTotal()` - the four DC inputs of every unit in the group)
+      // and through their off-grid ports, where an AC coupled array can feed in
+      // (`sys_eps_pv_p`, the firmware's `eps_pv`).  Both are generation, so the
+      // node shows both.
+      //
+      // The off-grid port's *output* (`sys_eps_p`) is deliberately not part of
+      // it: that is a load the unit is carrying.  `eps` and `eps_pv` are
+      // mutually exclusive by construction - the firmware moves a negative port
+      // reading into `eps_pv` and zeroes `eps` - so subtracting one from the
+      // other only recovers the port's signed power, and `sys_eps_p` on its own
+      // reaches several hundred watts on a metered unit with no PV connected.
+      //
+      // Clamped at 0: neither term is negative, and the drawing relies on a
+      // source that can never point backwards.
+      const epsPv = this._read("system_eps_input_power", 0);
+      const pvBase = this._read("system_pv_power", null);
+      const pv = pvBase === null ? null : Math.max(0, pvBase + epsPv);
       const pv2 = this._read("system_pv2_power", null);
       const grid = this._read("system_grid_power", null);
-      const load = this._read("system_load_power", null);
+      // The house load is measured on **two** AC ports and the device only puts
+      // one of them in `sys_load_p`.  Firmware (`GetGroupSecDataSys`):
+      //
+      //     plug = bat + pv - eps                  // on-grid AC port
+      //     load = grid + plug + pv2 - sp          // house, excluding plug & eps
+      //
+      // so the off-grid port's output (`sys_eps_p`, what the backup loads draw)
+      // is already subtracted out of `sys_load_p` and has to be added back.
+      // `sys_sp_p` is subtracted there too, but the smart plug has a node of its
+      // own in this drawing, so it is not added here - the history chart, which
+      // has no plug curve, adds all three.
+      const epsOut = this._read("system_eps_power", 0);
+      const loadBase = this._read("system_load_power", null);
+      const load = loadBase === null ? null : loadBase + epsOut;
       const smartPlug = this._read("system_smart_plug_power", null);
 
       // Is there a PV2 inverter / a smart plug in this system at all?  The
@@ -1394,13 +1428,13 @@ function _hmPowerFlowRegister() {
       let battery = this._read("system_battery_power", null);
       if (battery === null) battery = this._read("bat_power", 0);
 
-      // Battery SOC is deliberately the device level `soc` entity
-      // (`quick/state`, 1 s, the average of this unit's own packs) and NOT
-      // `system_soc`: the latter is capacity weighted across the whole network
-      // (this unit plus every slave), so it reads differently from the gauge on
-      // the dashboard and from the per-pack values.
-      let soc = this._read("soc", null);
-      if (soc === null) soc = this._read("system_soc", null);
+      // Battery SOC comes from the **system** block (`sys_soc`, 1 s): this
+      // drawing is the whole installation, and on a master with slaves
+      // `sys_soc` is the capacity weighted average of every unit - the same
+      // number the "System SOC" chart plots.  The device's own `soc` is only the
+      // fallback, for a slave, which publishes no system block at all.
+      let soc = this._read("system_soc", null);
+      if (soc === null) soc = this._read("soc", null);
 
       let status = this._readText("battery_status");
       if (!status) status = this._readText("bat_sts");
@@ -2274,14 +2308,13 @@ function _hmPowerFlowRegister() {
           fmt(fmtW(d.pv2)), t("Solar2", "光伏2"));
       }
       if (opts.grid) {
-        const g = num(d.grid);
-        const importing = g > 0;
-        // At ~0 W neither direction is true, so the node just says 电网.
-        const caption = off || Math.abs(g) < MIN_FLOW
-          ? t("Grid", "电网")
-          : (importing ? t("Grid in", "电网输入") : t("Grid out", "电网输出"));
+        /* The branch is captioned neutrally.  The meter's sign is not reliable
+           enough to claim a direction: a unit that imported almost all of its
+           energy still reported `sys_grid_p` <= 0 for the whole day, so the old
+           `g > 0` test labelled every reading as export regardless of the way
+           the power was actually going. */
         node(NODE_COL_R, NODE_ROW_TOP, "grid", working(d.grid),
-          fmt(fmtW(d.grid)), caption);
+          fmt(fmtW(d.grid)), t("Grid", "电网"));
       }
       if (opts.lamp) {
         node(NODE_COL_M, NODE_ROW_BOT, "load", working(d.load),
