@@ -10,6 +10,7 @@ firmware already registers them through MQTT discovery.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Final
@@ -71,6 +72,8 @@ from .const import (
 )
 from .coordinator import HoymilesCoordinator
 
+_LOGGER = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # value_fn helpers
 # ---------------------------------------------------------------------------
@@ -122,19 +125,59 @@ def s(field: str, default: Any = None) -> Callable[[dict], Any]:
     return _fn
 
 
-# ``system/state`` counts only the unit's own PV ports.  Protocol §45 reports
-# the third-party PV energy as flows of its own - into the battery (``tp2b``)
-# and out to the grid (``tp2g``).  There is no ``tp2l``, so the third-party
-# energy that reached the load is not in those numbers; ``system/state``
-# carries that port's own production as ``pv2_e`` instead.
+# Counting today's PV production needs both documents, because neither one
+# knows the whole installation.
 #
-# Hence the rule the dashboard shows (spec from the vendor app):
+# ``system/state`` counts each **inlet** separately:
 #
-#     own        = e2b + e2g + e2l
-#     third      = tp2b + tp2g
-#     total      = own + MAX(third, PV2)
-#     grid_rate  = (b2g + e2g + tp2g) / total
-#     grid_rate >  1 : self_rate = (e2b + tp2b + e2l + pv2_to_load) / total
+#     pv_e      the storage units' own PV ports (DC / MPPT) - the firmware
+#               accumulates these per string as ``PV%u pv_et``
+#     eps_in_e  what entered through the off-grid port: the daily energy of the
+#               array the firmware reports as power in ``eps_pv_p`` /
+#               ``sys_eps_pv_p``.  There is no ``eps_pv_e`` - this counter is
+#               the only energy figure for that port.
+#     pv2_e     the grid-tied micro inverters
+#
+# Protocol §45 draws the same day by **destination** instead: ``e2l`` to the
+# load, ``e2b`` to the battery, ``e2g`` to the grid.  On the hardware this was
+# measured on (MSA-280526090005, 2026-12-09) the two views are the same number:
+#
+#     pv_e + eps_in_e + pv2_e  ==  e2l + e2b + e2g     (4708 == 4708,
+#                                                      4813 == 4813)
+#
+# **The ``e2`` edges already include every inlet** - the off-grid array and the
+# micro inverters too - so they must never be added to the counters.
+#
+# ``tp2b`` / ``tp2g`` are §45's separate flows view of the *same* third-party
+# array ``pv2_e`` counts; there is no ``tp2l``, so the part that reached the
+# load is only ever in ``pv2_e``.  Whether the firmware also folds that array
+# into ``e2*`` decides how the two documents may be combined, and the field is
+# not populated on the hardware measured so far (``tp2*`` was 0 on all five
+# units while ``pv2_e`` was 1306 Wh).  To stay correct either way, only the
+# third-party energy the counters do *not* already carry is added on top:
+#
+#     third_extra = MAX(0, tp2b + tp2g - pv2_e)
+#     counters    = pv_e + eps_in_e + pv2_e
+#     flows       = (e2l + e2b + e2g) + third_extra
+#     pv_total    = MAX(counters, flows)
+#
+# * firmware that folds the array into ``e2*`` (measured here): ``tp2*`` is 0 or
+#   at most ``pv2_e``, so ``third_extra`` is 0 and both sides are equal.
+# * firmware that keeps it separate: ``pv2_e`` is 0, the counters miss the
+#   array, ``third_extra`` carries it and ``flows`` wins.
+#
+# ``MAX`` then only decides the remaining tie - a document that has not arrived
+# yet, or one that lags the other by a few Wh.  The tie-break favours the
+# counters, which see all three inlets even when §45 is silent.
+#
+# A unit without an off-grid array reports ``eps_in_e`` as 0, and one without
+# micro inverters reports ``pv2_e`` as 0, so the same rule serves every
+# hardware variant.
+#
+# The self-consumption rate divides by that same total:
+#
+#     grid_rate  = (b2g + e2g + tp2g) / pv_total
+#     grid_rate >  1 : self_rate = (e2b + tp2b + e2l + pv2_to_load) / pv_total
 #     grid_rate <= 1 : self_rate = 1 - grid_rate
 #
 # ``grid_rate`` counts **everything that left through the meter**, so the
@@ -144,10 +187,12 @@ def s(field: str, default: Any = None) -> Callable[[dict], Any]:
 # out over-reported self-consumption (97 % where the app showed 88.6 % -
 # 22/744 vs 85/744 of the day's 744 Wh).
 #
-# ``MAX`` because the two are two views of the same port: the measured flows
-# can miss the part consumed directly, and the reported production can lag.  A
-# unit with no third-party input has both at 0 and the total is just its own
-# production, so the same formula serves both hardware variants.
+# ⚠️ That split was measured on firmware that fills in ``tp2*``.  On the units
+# where the ``e2`` identity above was verified, ``tp2*`` stays 0 while
+# ``pv2_e`` is far from 0 - the array is folded into ``e2*`` there, so ``e2g``
+# is already the whole PV side and the ``tp2g`` term contributes nothing.  The
+# sum therefore has to stay as written: dropping ``tp2g`` would regress the
+# 88.6 % case, and it cannot double count while ``tp2g`` is 0.
 THIRD_PARTY_PV_FLOWS: Final = ("tp2b", "tp2g")
 # The PV side's own edges, as the documented document carries them.  A later
 # firmware revision added two more edges per side (``e2kl`` / ``e2loss`` and
@@ -208,48 +253,100 @@ def _fmt_energy(value: float) -> Any:
     return int(value) if float(value).is_integer() else round(value, 3)
 
 
-def pv_totals(data: dict[str, Any], field: str = "pv_e") -> dict[str, Any] | None:
-    """Today's PV production split the way the vendor app counts it.
+def _number(value: Any) -> float:
+    """``value`` as a float, 0 for anything absent or not numeric."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    ``pv_own`` is the unit's own ports.  It comes from the measured flows
-    (:data:`PV_OWN_FLOWS`) when §45 has arrived and from ``pv_e`` otherwise -
-    both are the same quantity, and the fallback keeps the tile alive in the
-    minutes between a restart and the first history document.  ``pv_extra`` is
-    ``MAX(third-party flows, PV2)``; ``pv_total`` is the sum.
+
+def _pv_day(data: dict[str, Any], field: str = "pv_e") -> dict[str, Any] | None:
+    """Today's PV production from both views, in Wh, undecorated.
+
+    Returns the two sides of the larger estimate together with the numbers they
+    were built from, so :func:`pv_totals` and :func:`self_consumption` can work
+    from one total.  ``None`` when neither document has arrived at all.
     """
-    system_pv = _payload(data, SRC_SYSTEM).get(field)
+    system = _payload(data, SRC_SYSTEM)
     groups = _sankey_groups(data)
-    measured = _flows_sum(groups, PV_OWN_FLOWS)
-    if measured > 0:
-        own = measured
-    elif system_pv is not None:
-        # No §45 document yet, or one that only carries zeros (a fresh start, a
-        # device that just woke up): the counters in ``system/state`` are the
-        # same quantity and must not be replaced by a zero.
-        try:
-            own = float(system_pv)
-        except (TypeError, ValueError):
-            return None
-    else:
+
+    ports = system.get(field)
+    eps = system.get("eps_in_e")
+    pv2 = system.get("pv2_e")
+    counters_known = ports is not None or eps is not None or pv2 is not None
+    ports_wh = _number(ports)
+    eps_wh = _number(eps)
+    pv2_wh = _number(pv2)
+    counters = ports_wh + eps_wh + pv2_wh
+
+    own = _flows_sum(groups, PV_OWN_FLOWS)
+    third = _flows_sum(groups, THIRD_PARTY_PV_FLOWS)
+    # ``pv2_e`` and ``tp2*`` describe one array; adding both would count it
+    # twice whenever the firmware folds it into the ``e2`` edges as well.
+    third_extra = max(0.0, third - pv2_wh)
+    measured = own + third_extra
+
+    if not counters_known and measured <= 0:
+        # No ``system/state`` and no §45: unknown, which is not the same as a
+        # day with no production.
         return None
 
-    third = _flows_sum(groups, THIRD_PARTY_PV_FLOWS)
-    pv2 = _pv2_today(data)
-    extra = max(third, pv2)
+    if counters >= measured:
+        own_side = ports_wh + eps_wh
+        third_side = pv2_wh
+        source = "system/state"
+    else:
+        own_side = own
+        third_side = third_extra
+        source = "flows"
     return {
-        "pv_own": _fmt_energy(own),
-        "pv_third_party": _fmt_energy(third),
-        "pv2_production": _fmt_energy(pv2),
-        "pv_extra": _fmt_energy(extra),
-        "pv_total": _fmt_energy(own + extra),
+        "ports": ports_wh,
+        "eps": eps_wh,
+        "pv2": pv2_wh,
+        "counters": counters,
+        "flows_own": own,
+        "flows_third": third,
+        "flows": measured,
+        "own": own_side,
+        "third": third_side,
+        "total": max(counters, measured),
+        "source": source,
+    }
+
+
+def pv_totals(data: dict[str, Any], field: str = "pv_e") -> dict[str, Any] | None:
+    """Today's PV production, split by inlet and by document.
+
+    ``pv_total`` is the number the tile shows (see the rule above).  The rest is
+    there so the figure can be traced back to what produced it: the three
+    counters ``system/state`` keeps, the flows §45 draws, and which of the two
+    views won.
+    """
+    day = _pv_day(data, field)
+    if day is None:
+        return None
+    return {
+        "pv_ports": _fmt_energy(day["ports"]),
+        "pv_eps": _fmt_energy(day["eps"]),
+        "pv2_production": _fmt_energy(day["pv2"]),
+        "pv_counters": _fmt_energy(day["counters"]),
+        "pv_flows": _fmt_energy(day["flows"]),
+        "pv_own": _fmt_energy(day["own"]),
+        "pv_third_party": _fmt_energy(day["third"]),
+        "pv_extra": _fmt_energy(day["third"]),
+        "pv_total": _fmt_energy(day["total"]),
+        "pv_source": day["source"],
     }
 
 
 def s_pv_total(field: str = "pv_e") -> Callable[[dict], Any]:
-    """Today's PV energy per the vendor rule (own ports + ``MAX(tp, PV2)``).
+    """Today's PV energy: every inlet the installation has, both views, max.
 
-    "PV today" on the dashboard means everything the PV side produced, and the
-    sankey's single PV node is that same sum - so a tile showing only ``pv_e``
+    "PV today" means everything the PV side produced - the units' PV ports, the
+    off-grid port's array and the grid-tied micro inverters - which is the sum
+    the rule above describes.  The sankey's single PV node is the same
+    quantity as far as §45 can see it, so a tile showing only ``pv_e``
     contradicted the diagram right next to it.
 
     ``None`` while neither ``system/state`` nor §45 has arrived: showing only a
@@ -272,15 +369,14 @@ def pv_today_split(data: dict[str, Any]) -> dict[str, Any] | None:
     return pv_totals(data)
 
 
-def self_consumption(
-    flows: dict[str, dict[str, int]], pv2: float
-) -> dict[str, Any] | None:
+def self_consumption(data: dict[str, Any]) -> dict[str, Any] | None:
     """The self-consumption figures of the day (vendor rule).
 
-    ``total`` is the day's PV production (see :func:`pv_totals`), ``grid_rate``
-    is how much of it left through the meter - own PV, the battery and the
-    third-party PV all count, because all three go out the same meter - and
-    ``self_rate`` is the share the house kept.
+    ``total`` is the day's PV production from :func:`_pv_day` - the same number
+    the tile prints, so the arc and the figure above it describe one quantity.
+    ``grid_rate`` is how much of it left through the meter - own PV, the battery
+    and the third-party PV all count, because all three go out the same meter -
+    and ``self_rate`` is the share the house kept.
 
     Above ``grid_rate = 1`` more energy was exported than the PV side produced -
     possible when the battery was charged from the grid and sold on - so the
@@ -289,33 +385,35 @@ def self_consumption(
     load, plus the third-party energy that went to the load (``pv2_to_load``,
     i.e. the PV2 production that is not visible in the two flows).
 
-    ``None`` when the document is missing or the day has no production at all;
+    ``None`` when the documents are missing or the day has no production at all;
     the card then keeps showing "—" instead of inventing 0 %.
 
     The function itself does not look at ``has_meter``: the *caller* decides
     whether a rate exists at all, because the flag lives on the coordinator
-    (§46) while this helper only sees the two documents.  Without a meter the
-    vendor rule has no measurement to divide by.
+    (§46) while this helper only sees the documents.  Without a meter the vendor
+    rule has no measurement to divide by.
     """
-    pv = flows.get("pv_prod") or {}
-    own = _flows_sum(flows, PV_OWN_FLOWS)
-    third = _flows_sum(flows, THIRD_PARTY_PV_FLOWS)
-    total = own + max(third, pv2)
-    if total <= 0:
+    day = _pv_day(data)
+    if day is None or day["total"] <= 0:
         return None
+    total = day["total"]
+
+    flows = _sankey_groups(data)
+    pv = flows.get("pv_prod") or {}
+    third = _flows_sum(flows, THIRD_PARTY_PV_FLOWS)
+    pv2_to_load = max(0.0, day["pv2"] - third)
 
     exported = (
-        float(pv.get("b2g") or 0)
-        + float(pv.get("e2g") or 0)
-        + float(pv.get("tp2g") or 0)
+        _number(pv.get("b2g"))
+        + _number(pv.get("e2g"))
+        + _number(pv.get("tp2g"))
     )
     grid_rate = exported / total
-    pv2_to_load = max(0.0, pv2 - third)
     if grid_rate > 1:
         consumed = (
-            float(pv.get("e2b") or 0)
-            + float(pv.get("tp2b") or 0)
-            + float(pv.get("e2l") or 0)
+            _number(pv.get("e2b"))
+            + _number(pv.get("tp2b"))
+            + _number(pv.get("e2l"))
             + pv2_to_load
         )
         self_rate = consumed / total
@@ -391,6 +489,34 @@ def pv(index: int, default: Any = None) -> Callable[[dict], Any]:
             return items[index].get("p", default)
 
         return default
+
+    return _fn
+
+
+def pv_total(default: Any = None) -> Callable[[dict], Any]:
+    """The device's whole PV input: the sum of ``pvs[].p`` from device/state.
+
+    ``device/state`` (§44) carries no top-level ``pv_p`` - only the per string
+    array - so the device level total has to be added up.  The 1 s ``quick/state``
+    does have ``pv_p``, but the history chart wants the 5 minute cadence (see the
+    ``_5_min`` descriptions), and this is the only 5 minute source for the total.
+    """
+
+    def _fn(data: dict[str, Any]) -> Any:
+        items = _payload(data, SRC_DEVICE).get("pvs")
+        if not isinstance(items, list) or not items:
+            return default
+
+        total = 0.0
+        seen = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("p")
+            if isinstance(value, (int, float)):
+                total += float(value)
+                seen = True
+        return total if seen else default
 
     return _fn
 
@@ -544,6 +670,13 @@ class HoymilesSensorDescription(SensorEntityDescription):
     attrs_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     # Hold the last known value across a restart, see HoymilesSensor.
     restore: bool = False
+    # Create the entity hidden in the registry.  The ``_5_min`` twins below exist
+    # only so the history charts can read a series whose sampling matches the
+    # recorder's 5-minute statistics bucket; nobody opens them from the UI, and
+    # nine extra rows would bury the sensors people actually look at.  A hidden
+    # entity is still added to the state machine, so it is still recorded and
+    # still gets statistics - only the entity list hides it.
+    visible_default: bool = True
 
 
 # Sensors whose topic V0.6.6 defines as 角色: 主机和单机 only.  A **slave** never
@@ -573,6 +706,17 @@ MASTER_ONLY_KEYS: Final = frozenset({
     "tou_plan_status",
     "tou_day_ack",
     "tou_week_ack",
+    # The 5 minute chart twins read ``system/state`` (§45), which a slave never
+    # publishes - the same rule as the energy counters above.
+    "system_pv_power_5_min",
+    "system_pv2_power_5_min",
+    "system_battery_power_5_min",
+    "system_grid_power_5_min",
+    "system_load_power_5_min",
+    "system_smart_plug_power_5_min",
+    "system_eps_power_5_min",
+    "system_eps_input_power_5_min",
+    "system_soc_5_min",
 })
 
 
@@ -583,6 +727,10 @@ MASTER_ONLY_KEYS: Final = frozenset({
 # bridges exactly that gap.  It is deliberately short: the counters start over
 # at midnight, so resurrecting yesterday's total would be worse than "—".
 RESTORE_MAX_AGE: Final = timedelta(hours=1)
+# How often `HoymilesSensor._async_hide_from_registry` retries when the registry
+# entry has not been written yet, and how long it waits between tries.
+HIDE_RETRY_ATTEMPTS: Final = 5
+HIDE_RETRY_DELAY: Final = 3
 # Alarms are a device-side snapshot, not a counter, so a restored list stays
 # useful longer than a restored energy total.  Half an hour is the bound: the
 # firmware only publishes ``alarm/state`` when the list changes and the topic is
@@ -690,6 +838,87 @@ SENSOR_DESCRIPTIONS: tuple[HoymilesSensorDescription, ...] = (
         key="system_eps_input_power_5m", name="System EPS Input Power (5 min)",
         value_fn=s("eps_pv_p"), **_POWER
     ),
+    # ---------------------------------------------------------------
+    # 5 minute twins of the system level readings (§45 ``system/state``).
+    #
+    # The history chart asks the recorder for ``mean`` per bucket, and a bucket
+    # is 5 minutes wide in the day view.  A series fed by the 1 s topic above
+    # puts dozens of samples in that bucket, so a battery that charges for half
+    # of it and discharges for the other half averages out to ~0 W - the curve
+    # then says "idle" while the unit was working.  Reading the 5 minute topic
+    # instead puts about **one** sample in each bucket, which is exactly the
+    # number the chart draws.
+    #
+    # These are twins, not replacements: the 1 s entities keep feeding the live
+    # cards (the energy flow diagram, the device illustration), where a 5 minute
+    # lag would be very visible.  Hidden from the entity list - see
+    # ``HoymilesSensorDescription.visible_default``.
+    #
+    # §45 names the system readings ``pv_p`` / ``bat_p`` / ``grid_p`` / ``soc``,
+    # i.e. the **same keys** §43 uses for the device level ones; the topic is
+    # what tells them apart, and ``s()`` reads §45.
+    HoymilesSensorDescription(
+        key="system_pv_power_5_min", name="System PV Power (5 min)",
+        value_fn=s("pv_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_pv2_power_5_min", name="System PV2 Power (5 min)",
+        value_fn=s("pv2_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_battery_power_5_min", name="System Battery Power (5 min)",
+        value_fn=s("bat_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_grid_power_5_min", name="System Grid Power (5 min)",
+        value_fn=s("grid_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_load_power_5_min", name="System Load Power (5 min)",
+        value_fn=s("load_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_smart_plug_power_5_min",
+        name="System Smart Plug Power (5 min)",
+        value_fn=s("sp_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_eps_power_5_min", name="System EPS Power (5 min)",
+        value_fn=s("eps_p"), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="system_soc_5_min", name="System SOC (5 min)",
+        value_fn=s("soc"), visible_default=False, **_SOC
+    ),
+    # ---------------- device/state : 5 min chart twins (device page) ----------------
+    # Same reason as the system level twins above: the Device page charts draw
+    # one point per 5 minute statistics bucket, so the series has to be sampled
+    # at 5 minutes or a battery that flips direction inside the bucket averages
+    # away to 0 W.  These read §44 ``device/state`` directly; the 1 s entities
+    # stay in place for the live cards.  Hidden from the entity list.
+    #
+    # ``pv_power`` (the device's whole PV input) has no top level field in §44 -
+    # only the per string ``pvs`` array - so ``pv_total`` adds it up.  The pack
+    # SOC curves need no twin: ``pack*_soc`` already reads ``device/state``.
+    #
+    # ``grid_on_power`` / ``grid_off_power`` need no twin either: §44 already has
+    # ``grid_on_power_5m`` / ``grid_off_power_5m`` for them, and those stay
+    # **visible** because the G2 power-flow card plots them.
+    HoymilesSensorDescription(
+        key="pv_power_5_min", name="PV Power (5 min)",
+        value_fn=pv_total(), visible_default=False, **_POWER
+    ),
+    HoymilesSensorDescription(
+        key="battery_power_5_min", name="Battery Power (5 min)",
+        value_fn=d("bat_p"), visible_default=False, **_POWER
+    ),
+    *[
+        HoymilesSensorDescription(
+            key=f"pv{idx}_power_5_min", name=f"PV{idx} Power (5 min)",
+            value_fn=pv(idx - 1), visible_default=False, **_POWER
+        )
+        for idx in range(1, 5)
+    ],
     # ---------------- device/state : battery & signal (5 min) ----------------
     HoymilesSensorDescription(
         key="battery_voltage", name="Battery Voltage", value_fn=d("bat_v"), **_VOLTAGE
@@ -892,9 +1121,11 @@ SENSOR_DESCRIPTIONS: tuple[HoymilesSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     # ---------------- system/state : daily energy (master/single) ----------------
-    # ``pv_e`` alone is the unit's own ports; the dashboard's "PV today" tile
-    # wants the whole PV side, so the third-party flows from §45 are added on
-    # top (see ``s_pv_total``).  The split stays readable as attributes.
+    # ``pv_e`` alone is the units' own PV ports; the dashboard's "PV today" tile
+    # wants everything that generated, so the off-grid port's input
+    # (``eps_in_e``) and the micro inverters (``pv2_e``) are added on top, and
+    # the result is cross-checked against §45's flows (see ``s_pv_total``).  The
+    # split stays readable as attributes.
     HoymilesSensorDescription(
         key="system_pv_energy_today",
         name="System PV Energy Today",
@@ -1042,6 +1273,14 @@ class HoymilesSensor(CoordinatorEntity[HoymilesCoordinator], RestoreEntity, Sens
         """Restore the last value so a restart does not blank a slow sensor."""
         await super().async_added_to_hass()
 
+        # `Entity.entity_registry_visible_default` is not honoured by this Home
+        # Assistant release, so the `_5_min` chart twins are hidden explicitly:
+        # they exist for the history chart, not for the entity list.  Skipped
+        # when the entry is already hidden, so this never fights the registry on
+        # every restart.
+        if not self.entity_description.visible_default:
+            self._async_hide_from_registry()
+
         if not self.entity_description.restore:
             return
 
@@ -1056,6 +1295,53 @@ class HoymilesSensor(CoordinatorEntity[HoymilesCoordinator], RestoreEntity, Sens
             self._restored_value = float(last.state)
         except (TypeError, ValueError):
             self._restored_value = None
+
+    def _async_hide_from_registry(self, attempt: int = 0) -> None:
+        """Hide this entity from the entity list, once.
+
+        Home Assistant removed ``Entity.entity_registry_visible_default``, so the
+        only portable way left is to write ``hidden_by`` on the registry entry.
+        The hider enum also lost its ``INTEGRATION`` member - this release only
+        accepts ``USER`` - so the value is resolved defensively instead of being
+        named outright.  A hidden entity is still in the state machine, so it is
+        still recorded and still produces statistics, which is exactly what the
+        chart twins need.
+
+        The registry entry is written a moment *after* the entity is added, so
+        the first attempt can find nothing even though the entity exists; a few
+        short retries close that race (observed on two of sixteen twins, which
+        stayed visible while the rest were hidden).
+        """
+        if not self.entity_id or not self.hass:
+            return
+        try:
+            from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+            registry = er.async_get(self.hass)
+            entry = registry.async_get(self.entity_id)
+            if entry is None:
+                if attempt < HIDE_RETRY_ATTEMPTS:
+                    from homeassistant.helpers.event import (  # noqa: PLC0415
+                        async_call_later,
+                    )
+
+                    async_call_later(
+                        self.hass,
+                        HIDE_RETRY_DELAY,
+                        lambda _now: self._async_hide_from_registry(attempt + 1),
+                    )
+                return
+            if entry.hidden_by is not None:
+                return
+            hider = getattr(er, "RegistryEntryHider", None)
+            value = getattr(hider, "USER", None) if hider is not None else None
+            registry.async_update_entity(
+                self.entity_id, hidden_by=value if value is not None else "user"
+            )
+        except Exception:  # noqa: BLE001 - a hidden flag must never break setup
+            _LOGGER.debug(
+                "Unable to hide %s from the registry", self.entity_id, exc_info=True
+            )
 
     @property
     def available(self) -> bool:
@@ -1150,6 +1436,24 @@ def _alarm_code(value: Any) -> int | None:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _alarm_sn(value: Any) -> str:
+    """The serial an alarm is about, or ``""`` when it carries none.
+
+    §27 makes ``sn`` optional: it names the unit or the battery pack the alarm
+    is about, which is the only way to act on a fault the gateway raises on
+    behalf of hardware it does not contain.  Older firmware omits the key
+    entirely; the current firmware always writes it, as 12 upper-case hex digits
+    - the same form ``HmGetDeviceSnStr()`` uses for the device id - and pads a
+    zero serial to ``"000000000000"`` instead of dropping it.  Both mean "no
+    serial", so both leave the attribute empty and the card has one condition
+    to test rather than two.
+    """
+    if not isinstance(value, str):
+        return ""
+    sn = value.strip()
+    return sn if sn and any(char != "0" for char in sn) else ""
 
 
 class HoymilesAlarmSensor(
@@ -1283,9 +1587,11 @@ class HoymilesAlarmSensor(
                 # §27 makes ``sn`` optional: a single unit omits it, a system
                 # with several devices uses it to say which one raised the
                 # alarm.  Only carried through when it is actually there, so the
-                # attribute does not gain a useless ``null`` on every unit.
-                sn = item.get("sn")
-                if isinstance(sn, str) and sn:
+                # attribute does not gain a useless ``null`` on every unit - and
+                # a zero serial, which the firmware pads rather than drops, does
+                # not count as "there".
+                sn = _alarm_sn(item.get("sn"))
+                if sn:
                     entry["sn"] = sn
                 decoded.append(entry)
             # Newest first: the list arrives in the order the device raised
@@ -1488,11 +1794,11 @@ class HoymilesEnergyFlowSensor(
             "battery_in": pv["e2b"] + pv["tp2b"] + load["g2b"],
             "battery_out": pv["b2g"] + load["efb"],
         }
-        # The day's PV production and self-consumption, per the vendor rule (see
-        # ``self_consumption``).  Exposed here rather than derived in a card
-        # because the rule mixes two documents - §45's flows and
-        # ``system/state``'s ``pv2_e`` - and both halves have to be read from
-        # one snapshot, or the tile and the diagram disagree by a few Wh.
+        # The day's PV production and self-consumption, per the rule above (see
+        # ``_pv_day``).  Exposed here rather than derived in a card because the
+        # rule mixes two documents - §45's flows and ``system/state``'s inlet
+        # counters - and both halves have to be read from one snapshot, or the
+        # tile and the diagram disagree by a few Wh.
         #
         # The rate only exists when a **grid meter** is part of the system
         # (§46 ``has_meter``): every branch of the rule divides by what the meter
@@ -1502,22 +1808,24 @@ class HoymilesEnergyFlowSensor(
         # figure for the first second after a restart would be wrong for exactly
         # the units this is meant to silence.  With no rate the gauge draws its
         # "—" placeholder, which is the honest answer.
-        pv2_today = _pv2_today(self.coordinator.data or {})
+        data = self.coordinator.data or {}
+        totals = pv_totals(data)
+        if totals is not None:
+            attributes.update(totals)
+        else:
+            # No document yet: the PV2 counter needs no flows, so it can still
+            # be reported on its own.
+            attributes["pv2_production"] = _fmt_energy(_pv2_today(data))
+        # No meter or no production today leaves the ratios absent, not zero - a
+        # 0 % arc would claim the house used nothing.  The PV total itself does
+        # not depend on the meter, so it stays.
         rate = (
-            self_consumption(flows, pv2_today)
+            self_consumption(data)
             if self.coordinator.has_meter is True
             else None
         )
         if rate is not None:
             attributes.update(rate)
-        else:
-            # No meter, no production today, or no document yet: the ratios are
-            # unknown, not zero - a 0 % arc would claim the house used nothing.
-            # The PV total itself is independent of the meter, so it stays.
-            totals = pv_totals(self.coordinator.data or {})
-            if totals is not None:
-                attributes["pv_total"] = totals["pv_total"]
-            attributes["pv2_production"] = _fmt_energy(pv2_today)
         # The flags the cards need in order to decide what to draw.  A power
         # reading cannot stand in for them: a PV2 inverter or a smart plug
         # that is merely idle reports 0 W, exactly like an absent one.
