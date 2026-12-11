@@ -519,6 +519,13 @@ function _hmControlRegister() {
     heat_param: ["heating_setpoint", "heat_param"],
     heat_mode: ["heating_mode", "heat_mode"],
     input_power: ["input_power_limit", "input_power"],
+    /* §9 publishes this as "Power Control", so the entity id ends in
+       `power_control` while the protocol key - and the topic this row writes to
+       - says `power_ctrl`.  Without the alias the whole row was blind: the
+       slider could not be seeded from the device's value and fell back to the
+       protocol default band, which the device's own `min`/`max` (bounded by the
+       current input/output limits) then contradicted. */
+    power_ctrl: ["power_control", "power_ctrl"],
     /* V0.6.6 §29/§30: the firmware's discovery name is "Feed Power Limit", so
        the entity id ends in `feed_power_limit`, not `feed_power`. */
     feed_power: ["feed_power_limit", "feed_power"],
