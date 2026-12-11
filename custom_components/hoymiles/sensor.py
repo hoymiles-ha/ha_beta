@@ -715,7 +715,11 @@ MASTER_ONLY_KEYS: Final = frozenset({
     "system_load_power_5_min",
     "system_smart_plug_power_5_min",
     "system_eps_power_5_min",
-    "system_eps_input_power_5_min",
+    # The description key below says `_5m` while its name - and therefore its
+    # entity id - says `5 min`.  This gate matches on the *key*, so it has to use
+    # the short spelling; with the long one the entity stayed `unknown` on a
+    # slave while every other twin went `unavailable`.
+    "system_eps_input_power_5m",
     "system_soc_5_min",
 })
 
