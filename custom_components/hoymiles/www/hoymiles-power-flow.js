@@ -853,6 +853,20 @@ function _hmPowerFlowRegister() {
     return String(name).toLowerCase().replace(/[^a-z0-9]+/g, "");
   }
 
+  /**
+   * Entity id suffixes that name the same reading under two spellings.
+   *
+   * The protocol field is `bat_p` (§43/§44) and this package publishes it as
+   * "Battery Power", so the entity is `sensor.<dev>_battery_power` while the
+   * power-flow card asks for `bat_power` - one value, two names.  The battery
+   * card and the dashboard series already carry this alias; without it here the
+   * lookup came back empty and the flow card's battery node read 0 W.
+   */
+  const SUFFIX_ALIASES = {
+    bat_power: ["battery_power"],
+    battery_power: ["bat_power"],
+  };
+
   function esc(text) {
     return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -1261,6 +1275,32 @@ function _hmPowerFlowRegister() {
     }
 
     /**
+     * Resolve an entity id for this device, following the known aliases.
+     *
+     * The suffix a caller uses is the name the card was written against, which
+     * is not always the one this package produces (`bat_power` here,
+     * `battery_power` there).  The plain lookup is tried first and the alias
+     * only when it fails, so an override or an exact match always wins.
+     */
+    _resolveEntity(suffix, domain = "sensor") {
+      const found = this._resolveExact(suffix, domain);
+      if (found) return found;
+      const aliases = SUFFIX_ALIASES[suffix];
+      if (!aliases) return null;
+      for (const alias of aliases) {
+        const hit = this._resolveExact(alias, domain);
+        if (hit) {
+          /* Remember the answer under the name the caller asked for: the
+             failing first lookup is O(entities) and this card re-renders on
+             every state change. */
+          this._cache.set(`${domain}:${suffix}`, hit);
+          return hit;
+        }
+      }
+      return null;
+    }
+
+    /**
      * Resolve an entity id for this device.
      *
      * Three strategies, cheapest first: the conventional
@@ -1269,7 +1309,7 @@ function _hmPowerFlowRegister() {
      * Results are cached, because the scan is O(entities) and the card
      * re-renders on every state change.
      */
-    _resolveEntity(suffix, domain = "sensor") {
+    _resolveExact(suffix, domain = "sensor") {
       const overrides = (this._config.entities || {});
       if (overrides[suffix]) return overrides[suffix];
 
