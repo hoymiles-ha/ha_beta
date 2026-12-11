@@ -300,8 +300,25 @@ SANKEY_LOAD_CONS: Final = ("efpv", "efb", "efg", "g2b")
 # 23:59.
 SANKEY_HISTORY_DAYS: Final = 31
 
-# Discovery topic used for auto-discovery in the config flow.
-T_DISCOVERY: Final = "homeassistant/switch/+/config"
+# Topics the config flow listens on to offer a device.
+#
+# A unit is present if it shows up on **either** of these, and they cover
+# different moments of its life:
+#
+# * ``sensor/<dev>/attributes`` - the unit describing itself.  Published on
+#   connect as a **retained** message over both MQTTS and plain MQTT, so a unit
+#   that is currently switched off is still offered (its retained copy is on the
+#   broker) and a fresh subscriber sees every known unit without waiting.
+# * ``sensor/<dev>/quick/state`` - the 1 s heartbeat (§43).  Not retained, so it
+#   proves the unit is alive *right now*; it is also the topic that arrives
+#   first after a power-up, before the discovery configs are out.
+#
+# Neither is a discovery config, on purpose: a config describes one optional
+# control, so anchoring discovery on one would make a unit that lacks that
+# control invisible even though it is talking to the broker perfectly well.
+T_DISCOVERY_ATTRIBUTES: Final = "homeassistant/sensor/+/attributes"
+T_DISCOVERY_QUICK: Final = "homeassistant/sensor/+/quick/state"
+T_DISCOVERY_TOPICS: Final = (T_DISCOVERY_ATTRIBUTES, T_DISCOVERY_QUICK)
 
 # ---------------------------------------------------------------------------
 # Firmware discovery patching (see discovery_override.py)
@@ -735,7 +752,7 @@ ALARM_CODES_STORAGE: Final = {
     1506: "Sys File Abnormal",
     1507: "Sys Phase Abnormal",
     2111: "Sys Meter Miss Abnormal",
-    2113: "Found the 485 Electricity Meter",
+    2113: "Found the Electricity Meter",
 }
 
 ALARM_CODES_INVERTER: Final = {
@@ -914,7 +931,7 @@ ALARM_CODES_STORAGE_ZH: Final = {
     1506: "系统文件异常",
     1507: "系统相位异常",
     2111: "系统电表缺失异常",
-    2113: "发现 485 电表",
+    2113: "发现电表",
 }
 
 ALARM_CODES_INVERTER_ZH: Final = {

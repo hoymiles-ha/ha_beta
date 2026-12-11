@@ -119,6 +119,27 @@
 >
 > `pv_num` / `pvs` 字段在 PID=0x2806 的机型上不发布，`PV1..PV4 Power` 为 `unknown`。
 
+### 实体 ID 被改名
+
+`entity_id` 并不是稳定的。把设备放进某个区域并确认 Home Assistant 弹出的
+**「更新实体 ID」**提示后，它的每个实体都会被加上区域前缀
+（`sensor.msa_1_pv_power` → `sensor.living_room_msa_1_pv_power`），用户也可以
+手动改任意一个。
+
+生成的仪表板必须跟着变：
+
+* `build_dashboard_config` 写入的是**实体注册表**里的 id（`_registry_entity_ids`），
+  键取自*真实* entity id 的后缀——unique_id 并不一致：`grid_on_power_5m` 实际落在
+  `..._grid_on_power_5_min`，`pack1_soc` 落在 `..._pack_1_soc`。按序列号推导仍是
+  兜底，用于平台尚未注册实体的那个窗口。
+* `_heal_entity_ids` 在**每次 setup** 时修复**已经存下来的**仪表板，且排在模板升级
+  判断之前，所以用户自定义过的仪表板同样会被修好。它只改写「以 `sensor.` 开头、
+  含本设备 slug、后缀被注册表认识、且已经取不到状态」的 id——指向别处实体的卡片
+  保持原样。
+
+两条路都不需要重建仪表板，而这正是原来的问题：页面只写一次，之后再也没有任何
+代码回头看这些引用。
+
 ## 可用性判定
 
 所有实体都带可用性判定：`quick/state` 超过 **2 分钟**（或 `device/state`、

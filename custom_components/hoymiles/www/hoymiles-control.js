@@ -519,6 +519,13 @@ function _hmControlRegister() {
     heat_param: ["heating_setpoint", "heat_param"],
     heat_mode: ["heating_mode", "heat_mode"],
     input_power: ["input_power_limit", "input_power"],
+    /* §9 publishes this as "Power Control", so the entity id ends in
+       `power_control` while the protocol key - and the topic this row writes to
+       - says `power_ctrl`.  Without the alias the whole row was blind: the
+       slider could not be seeded from the device's value and fell back to the
+       protocol default band, which the device's own `min`/`max` (bounded by the
+       current input/output limits) then contradicted. */
+    power_ctrl: ["power_control", "power_ctrl"],
     /* V0.6.6 §29/§30: the firmware's discovery name is "Feed Power Limit", so
        the entity id ends in `feed_power_limit`, not `feed_power`. */
     feed_power: ["feed_power_limit", "feed_power"],
@@ -1619,12 +1626,22 @@ function _hmControlRegister() {
           -webkit-appearance: none; appearance: none;
         }
         .slider .bar input[type="range"]:disabled { cursor: not-allowed; }
-        /* Read-out: plain text, blue, right aligned on a fixed width so the
-           numbers of stacked rows line up. */
-        .slider .val { flex: 0 0 auto; min-width: 30px; text-align: right;
+        /* Read-out: a text field rather than a label.  A 16 px knob over ~200 px
+           is about 12 W per pixel on a 100..2500 W band, so a value that has to
+           be exact is typed instead of dragged - the field commits on change
+           (blur or Enter) and is clamped into the same band the slider travels.
+           Number spinners and the scroll-wheel behaviour of type=number would
+           both be wrong in a control panel, hence a text field with a numeric
+           keypad hint. */
+        .slider .val { flex: 0 0 auto; text-align: right; padding: 1px 3px;
                        font-size: 13.5px; font-weight: 600;
                        color: var(--primary-color);
-                       font-variant-numeric: tabular-nums; }
+                       font-variant-numeric: tabular-nums;
+                       background: none; border: none; outline: none;
+                       border-radius: 6px; cursor: text; }
+        .slider .val:hover { background: var(--secondary-background-color, rgba(120,120,128,.10)); }
+        .slider .val:focus { background: var(--secondary-background-color, rgba(120,120,128,.16));
+                             box-shadow: inset 0 -1px 0 var(--primary-color); }
         select {
           font: inherit; font-size: 15px; padding: 7px 10px;
           border-radius: 10px; border: 1px solid transparent;
@@ -2832,17 +2849,23 @@ function _hmControlRegister() {
     }
 
     /**
-     * May it use the 角色: 仅多相主机 topic (§23/§24)?
+     * May this row be drawn, judged by what the unit *announced*?
      *
-     * §32 publishes `phase_output_power` only on a multi phase master, and the
-     * integration mirrors it onto the three phase numbers - so "reported" is the
-     * exact capability test, not a model name.
+     * The rule the whole Control page follows: the unit re-describes itself
+     * with ``sensor/<dev>/attributes`` and then republishes the discovery
+     * objects of the profile it is running now (see ``card_capabilities`` on
+     * the backend).  An object it did **not** republish belongs to a profile it
+     * has left - often a retained config from an earlier protocol - so the row
+     * built on it goes away, even though its entity still exists: entities are
+     * never deleted once created, which is exactly why entity existence cannot
+     * be the test.
+     *
+     * ``_has`` stays a hard prerequisite - without the entity there is nothing
+     * to read or to send - and when the backend cannot answer yet ``_capsOk``
+     * fails open, so an unknown profile keeps the page it always had.
      */
-    _allowPhase() {
-      if (!this._allowMaster()) return false;
-      return ["a", "b", "c"].some(
-        (p) => this._state(`phase_${p}_output_power`) != null
-      );
+    _announced(cap, key, domain = "number") {
+      return this._capsOk(cap) && this._has(key, domain);
     }
 
     _number(key) {
@@ -2922,45 +2945,61 @@ function _hmControlRegister() {
      */
     _seedLimits() {
       if (!this._hass || !this._hass.states) return;
-      const put = (field, value, lo, hi, decimals = 0) => {
+      /* Every band is taken from the entity the device built (or this
+         integration created for it), with the protocol default only as a
+         fallback.  The firmware declares its own range in the group's `meta`
+         topic - and, for the per-phase output ceiling, in its discovery payload
+         - so a model whose ceiling is lower must not seed a value above it. */
+      const put = (field, key, value, fallbackLo, fallbackHi, decimals = 0) => {
         if (value == null || this[field] !== "") return;
-        this[field] = String(this._round(this._clamp(value, lo, hi), decimals));
+        const band = this._bounds(key, fallbackLo, fallbackHi);
+        this[field] = String(this._round(this._clamp(value, band.lo, band.hi), decimals));
       };
-      put("_fanPcs", this._number("pcs_fan_speed"), FAN_SPEED.lo, FAN_SPEED.hi);
-      put("_fanBat", this._number("battery_fan_speed"), FAN_SPEED.lo, FAN_SPEED.hi);
-      /* The heater's range depends on its mode, so seed against the range that
+      put("_fanPcs", "pcs_fan_speed", this._number("pcs_fan_speed"),
+        FAN_SPEED.lo, FAN_SPEED.hi);
+      put("_fanBat", "battery_fan_speed", this._number("battery_fan_speed"),
+        FAN_SPEED.lo, FAN_SPEED.hi);
+      /* The heater's range depends on its mode, so the fallback is the band that
          mode implies instead of clamping a 25 °C target into a 175 W band.  The
-         LIVE mode is the one the reported number belongs to. */
+         LIVE mode is the one the reported number belongs to; the entity itself
+         already reports the device's `range_by_mode`. */
       const heatRange = this._heatModeLive() === "temp" ? HEAT_TEMP : HEAT_POWER;
-      put("_heatPower", this._number("heat_param"), heatRange.lo, heatRange.hi);
-      put("_pvPower", this._number("pv_power_limit"), PV_POWER.lo, PV_POWER.hi);
-      put("_gridP", this._number("fine_grid_power"),
+      put("_heatPower", "heat_param", this._number("heat_param"),
+        heatRange.lo, heatRange.hi);
+      put("_pvPower", "pv_power_limit", this._number("pv_power_limit"),
+        PV_POWER.lo, PV_POWER.hi);
+      put("_gridP", "fine_grid_power", this._number("fine_grid_power"),
         GRID_POWER.lo, GRID_POWER.hi, 1);
-      put("_meterP", this._number("meter_power"), METER_CTRL.lo, METER_CTRL.hi, 1);
+      put("_meterP", "meter_power", this._number("meter_power"),
+        METER_CTRL.lo, METER_CTRL.hi, 1);
       /* The entity ids follow the *names* ("Meter Output Energy"), not the
          description keys, so these two are resolved by name. */
-      put("_meterOut", this._number("meter_output_energy"),
+      put("_meterOut", "meter_output_energy", this._number("meter_output_energy"),
         METER_ENERGY.lo, METER_ENERGY.hi);
-      put("_meterIn", this._number("meter_input_energy"),
+      put("_meterIn", "meter_input_energy", this._number("meter_input_energy"),
         METER_ENERGY.lo, METER_ENERGY.hi);
-      put("_inputPower", this._number("input_power"),
+      put("_inputPower", "input_power", this._number("input_power"),
         INPUT_POWER.lo, INPUT_POWER.hi);
-      put("_feedPower", this._number("feed_power"),
+      put("_feedPower", "feed_power", this._number("feed_power"),
         FEED_POWER.lo, FEED_POWER.hi);
       /* V0.6.6 §27 / §31: the two new per phase groups keep their boxes in an
          object (like `_phase`), so they cannot use `put()`; the output group is
          seeded by `_seedInputs`. */
       for (const spec of PHASE_LIMITS.slice(1)) {
         const draft = this[spec.draft];
+        /* The device declares this group's band in its own ``meta`` topic, so
+           the seed follows it instead of the protocol default - the ceiling can
+           shrink with the hardware (a 2000 W phase must not seed at 2500). */
+        const band = this._bounds(spec.keys[0], PHASE_BAND.lo, PHASE_BAND.hi);
         ["a", "b", "c"].forEach((p, i) => {
           const value = this._number(spec.keys[i]);
           if (value == null || draft[p] !== "") return;
-          draft[p] = String(this._clamp(value, PHASE_BAND.lo, PHASE_BAND.hi));
+          draft[p] = String(this._clamp(value, band.lo, band.hi));
         });
       }
-      put("_socH", this._number("charge_soc_limit"),
+      put("_socH", "charge_soc_limit", this._number("charge_soc_limit"),
         SOC_CHARGE.lo, SOC_CHARGE.hi);
-      put("_socL", this._number("discharge_soc_limit"),
+      put("_socL", "discharge_soc_limit", this._number("discharge_soc_limit"),
         SOC_DISCHARGE.lo, SOC_DISCHARGE.hi);
     }
 
@@ -3028,10 +3067,11 @@ function _hmControlRegister() {
          groups, keyed per phase so one edited box does not drag the others. */
       for (const spec of PHASE_LIMITS.slice(1)) {
         const draft = this[spec.draft];
+        const band = this._bounds(spec.keys[0], PHASE_BAND.lo, PHASE_BAND.hi);
         ["a", "b", "c"].forEach((p, i) => {
           const value = this._number(spec.keys[i]);
           if (value == null) return;
-          const next = String(this._clamp(value, PHASE_BAND.lo, PHASE_BAND.hi));
+          const next = String(this._clamp(value, band.lo, band.hi));
           const key = `${spec.draft}_${p}`;
           const prev = this._seenDraft[key];
           this._seenDraft[key] = next;
@@ -3086,11 +3126,12 @@ function _hmControlRegister() {
       track("_powerCtrl", this._number("power_ctrl"), -1000, 1000);
       track("_outputPower", this._number("output_power"), 100, 2500);
       /* The per-phase boxes live in `_phase`, not in a top-level draft. */
+      const phaseBand = this._bounds("phase_a_output_power", PHASE_BAND.lo, PHASE_BAND.hi);
       for (const p of ["a", "b", "c"]) {
         const value = this._number(`phase_${p}_output_power`)
           ?? this._number("phase_output_power");
         if (value == null) continue;
-        const next = String(this._clamp(value, 100, 2500));
+        const next = String(this._clamp(value, phaseBand.lo, phaseBand.hi));
         const key = `phase_${p}`;
         const prev = this._seenDraft[key];
         this._seenDraft[key] = next;
@@ -4406,8 +4447,12 @@ function _hmControlRegister() {
 
     /** §38: both fan levels in one partial object. */
     _sendFanSpeed() {
-      const pcs = Math.round(this._clamp(this._fanPcs, FAN_SPEED.lo, FAN_SPEED.hi));
-      const bat = Math.round(this._clamp(this._fanBat, FAN_SPEED.lo, FAN_SPEED.hi));
+      /* Clamped to what each fan's own entity advertises (`_fanMax()` reads the
+         device's `meta` band), not to the protocol default, so a model whose fan
+         tops out lower cannot be sent a level it does not have. */
+      const max = this._fanMax();
+      const pcs = Math.round(this._clamp(this._fanPcs, FAN_SPEED.lo, max.pcs));
+      const bat = Math.round(this._clamp(this._fanBat, FAN_SPEED.lo, max.bat));
       this._runAction({
         title: this._t("Fan speed", "风扇转速"),
         steps: [this._t(
@@ -4857,6 +4902,25 @@ function _hmControlRegister() {
       /* §7-§8: ``select/<dev>/ems_mode`` is 仅MQTTS, so a unit running plain
          MQTT has no mode picker at all. */
       if (!this._capsOk("ems_mode")) return "";
+
+      /* `ems_mode/config` on its own is a **baseline, not a control**: it is what
+         every unit publishes, including a slave, and on a slave it lists
+         `general` and nothing else (§7/§9/§11/§13/§15 are 主机/单机).  Drawing the
+         card there meant one button that is already pressed, under a sentence
+         telling the reader to "switch to another mode" that this unit does not
+         have - a card that says nothing and looks broken.
+
+         So the card needs a second mode to be worth its space.  It appears as
+         soon as the discovery payload offers one, which is what makes a promoted
+         unit (or a firmware that reports the full list) get it back without
+         anything else changing.
+
+         The one exception is a unit that *reports* a system level mode while
+         only being able to pick `general`: the card then stays, because the
+         `masterOnly` note below is the explanation for that very state. */
+      const pickable = this._emsOptions().filter((id) => id !== "general");
+      if (!pickable.length && (!mode || mode === "general")) return "";
+
       const rows = [this._emsRow()];
 
       /* The picker only offers the modes §7 allows for this role, so the three
@@ -4940,9 +5004,9 @@ function _hmControlRegister() {
 
       /* `wide` is decided by what the card actually shows: the picker needs two
          tracks once it carries four or five modes, and a setpoint row or the
-         plan editor needs two whatever the picker holds. Two modes (a slave)
-         fit in one track, so that card is exactly as wide as the cards above
-         it instead of stretching over a track it does not use. */
+         plan editor needs two whatever the picker holds. A narrower picker fits
+         in one track, so that card is exactly as wide as the cards above it
+         instead of stretching over a track it does not use. */
       const wide = mode === "mqtt_ctrl" || mode === "tou_plan"
         || mode === "fine_ctrl" || mode === "meter_ctrl"
         || this._emsOptions().length > 3;
@@ -5115,9 +5179,14 @@ function _hmControlRegister() {
       const showPhase = this._config.show_phase !== false;
       const groups = [];
 
+      /* Every row below is gated on the object the unit **announced**, not on
+         the entity it once created: `_announced` is the one rule the whole page
+         follows (see its docstring).  A group whose object is missing from the
+         current profile disappears entirely - the picker above then offers one
+         fewer category. */
       const io = [];
-      if (this._has("output_power")) io.push(this._outputRow());
-      if (this._has("input_power")) io.push(this._inputRow());
+      if (this._announced("output_power", "output_power")) io.push(this._outputRow());
+      if (this._announced("input_power", "input_power")) io.push(this._inputRow());
       if (io.length) {
         groups.push({
           id: "io", en: "Input / output", zh: "输入/输出", rows: io,
@@ -5125,15 +5194,10 @@ function _hmControlRegister() {
       }
 
       const phase = [];
-      /* The per-phase OUTPUT entities exist on every device (number.py creates
-         them unconditionally), so "the entity exists" proves nothing there - the
-         capability test is whether the device actually reports a phase value
-         (§46 `phase_output_power`). The two V0.6.6 groups are only created from
-         their `meta` topic, so for them existence IS the test. */
-      if (showPhase && this._allowPhase() && this._has(PHASE_LIMITS[0].keys[0])) {
+      if (showPhase && this._announced("phase_output_power", PHASE_LIMITS[0].keys[0])) {
         phase.push(this._phaseRow(PHASE_LIMITS[0]));
       }
-      if (showPhase && this._has(PHASE_LIMITS[1].keys[0])) {
+      if (showPhase && this._announced("phase_input_power", PHASE_LIMITS[1].keys[0])) {
         phase.push(this._phaseRow(PHASE_LIMITS[1]));
       }
       if (phase.length) {
@@ -5145,7 +5209,7 @@ function _hmControlRegister() {
         });
       }
 
-      if (showPhase && this._has(PHASE_LIMITS[2].keys[0])) {
+      if (showPhase && this._announced("phase_house_in_power", PHASE_LIMITS[2].keys[0])) {
         /* V0.6.7 §31: the three limits only mean anything while the group's own
            `enable` is on, so the switch rides in the row and the sliders are
            simply not drawn while it is off (see `_phaseRow`). */
@@ -5157,7 +5221,7 @@ function _hmControlRegister() {
         });
       }
 
-      if (this._has("feed_power") && this._allowMaster()) {
+      if (this._announced("feed_power", "feed_power") && this._allowMaster()) {
         /* V0.6.7 §29: same shape as the house group - the enable switch decides
            whether the limit exists at all, so an off switch leaves one compact
            row instead of a dead slider.  §29/§30 are 主机和单机, so a
@@ -5197,8 +5261,10 @@ function _hmControlRegister() {
       if (!this._allowMaster()) return "";
       /* Every limit group is MQTT&MQTTS, so the unit republishes at least one
          of them in either protocol.  None of them means the unit does not have
-         a ceiling at all - and then there is no card.  The rows inside follow
-         the old existence logic, so a group never loses half its fields. */
+         a ceiling at all - and then there is no card.  The groups themselves are
+         gated row by row in `_powerLimitGroups`, on the object the unit
+         announced, so a group the unit stopped announcing disappears instead of
+         lingering on the entity it created once. */
       if (!this._capsOk(
         "output_power", "input_power", "phase_output_power",
         "phase_input_power", "phase_house_in_power", "feed_power",
@@ -5334,7 +5400,11 @@ function _hmControlRegister() {
      * sense.
      */
     _socCard() {
-      if (!this._capsOk("soc_h_limit", "soc_l_limit")) return "";
+      /* Both cut-offs are announced separately (§33 - §36) and they are drawn as
+         one paired slider, so both have to be in the current profile: a unit
+         that stopped announcing one of them would otherwise keep a handle that
+         no longer means anything. */
+      if (!this._capsOk("soc_h_limit") || !this._capsOk("soc_l_limit")) return "";
       if (!this._has("charge_soc_limit") && !this._has("discharge_soc_limit")) {
         return "";
       }
@@ -5515,14 +5585,56 @@ function _hmControlRegister() {
         const v = settle(el.value);
         if (v !== "" && v !== el.value) el.value = v;
         paint(barEl, v);
+        /* The read-out is a field now, so it is written as a property instead of
+           into a text node. lit only assigns a property binding when its value
+           actually changes, so an imperative write like this one survives the
+           next render - the same reason the range input itself can be set here. */
         const out = barEl.nextElementSibling;
-        if (!out) return;
-        const node = out.lastChild;
-        if (node && node.nodeType === Node.TEXT_NODE) node.data = String(v);
-        /* No text node to write into (first interaction of a blank slider):
-           let lit draw it, so the span gets its node back. */
-        else this.requestUpdate();
+        if (out && out.value !== String(v)) out.value = String(v);
       };
+
+      /* Typed entry.  The value is committed on `change` (blur or Enter) rather
+         than on every keystroke: clamping while typing would turn "2000" into
+         "100" after the first "2", and the pair controls would shove their
+         neighbour around mid-word.  It is snapped to the slider's own step and
+         clamped into the same [lo, hi] band, so what the field shows and what
+         Send publishes are the same number. */
+      const fromField = (e) => {
+        const el = e.target;
+        const barEl = el.parentElement.querySelector(".bar");
+        const raw = String(el.value == null ? "" : el.value).trim();
+        const parsed = Number(raw.replace(",", "."));
+        if (raw === "" || !Number.isFinite(parsed)) {
+          /* A blank or half-typed field that loses focus goes back to what the
+             row was showing: an empty setpoint must not reach the device. */
+          const back = has ? current : lo;
+          el.value = String(back);
+          paint(barEl, back);
+          return;
+        }
+        const st = num(step);
+        const snapped = Number.isFinite(st) && st > 0
+          ? Number((lo + Math.round((parsed - lo) / st) * st).toFixed(6))
+          : parsed;
+        const v = settle(String(this._clamp(snapped, lo, hi)));
+        el.value = String(v);
+        paint(barEl, v);
+        /* Move the knob to the typed value at once.  The draft is a plain field,
+           not a reactive property, so the slider would otherwise sit at its old
+           position until the next state update (up to a second) - long enough to
+           look like the input had been ignored. */
+        const range = barEl && barEl.querySelector('input[type="range"]');
+        if (range && range.value !== String(v)) range.value = String(v);
+      };
+
+      /* Wide enough for the largest number the band allows, plus one character
+         of slack, so the digits do not jump when the value changes. */
+      const chars = Math.max(
+        String(lo).length,
+        String(hi).length,
+        has ? String(current).length : 0,
+        4,
+      ) + 1;
 
       return html`
         <div class=${compact ? "slider compact" : "slider"}>
@@ -5533,7 +5645,14 @@ function _hmControlRegister() {
             <input type="range" min=${lo} max=${hi} step=${step}
               .value=${String(safe)} ?disabled=${disabled} @input=${fromTrack} />
           </div>
-          <span class="val">${has ? current : ""}</span>
+          <input class="val" type="text" inputmode="decimal"
+            style=${`width:${chars}ch`}
+            .value=${has ? String(current) : ""}
+            ?disabled=${disabled}
+            title=${this._t("Type a value, then press Enter",
+              "可直接输入数值，回车生效")}
+            @change=${fromField}
+            @keydown=${(e) => { if (e.key === "Enter") e.target.blur(); }} />
           <span class="unit">${unit}</span>
           ${onSend ? html`
             <button class="btn primary" ?disabled=${disabled}
@@ -5658,10 +5777,10 @@ function _hmControlRegister() {
     _emsRow() {
       const current = this._emsMode();
       const supported = this._emsOptions();
-      /* Only the offered modes are listed: a **slave** getting two of the five
-         is the point, not a gap. Greying out the other three kept explaining
-         modes the unit can never enter - and the five-column layout left them
-         looking like dropped buttons. */
+      /* Only the offered modes are listed: a picker that carries one mode fewer
+         than the protocol's five is the point, not a gap. Greying out the rest
+         kept explaining modes the unit can never enter - and the five-column
+         layout left them looking like dropped buttons. */
       const options = EMS_MODES
         .filter((mode) => supported.includes(mode.id))
         .map((mode) => ({

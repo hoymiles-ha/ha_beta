@@ -56,6 +56,7 @@ from .const import (
     PHASE_POWER_STEP,
 )
 from .coordinator import HoymilesCoordinator
+from .discovery_override import phase_output_band
 from .entity_gate import async_add_gated_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -150,6 +151,7 @@ class HoymilesPhaseNumber(
         super().__init__(coordinator)
         self.entity_description = description
         self._phase = description.phase
+        self._dev_id = dev_id
         self._attr_unique_id = f"{DOMAIN}_{dev_id}_{description.key}"
         self._attr_name = description.name
         self._attr_device_info = DeviceInfo(
@@ -163,6 +165,24 @@ class HoymilesPhaseNumber(
     def available(self) -> bool:
         """Return True while the device is still pushing data."""
         return self.coordinator.available
+
+    @property
+    def native_min_value(self) -> float:
+        """The low end the device advertises for one phase.
+
+        These entities are created here rather than by MQTT discovery, so their
+        range used to be a constant in ``const.py``.  The device's own
+        ``phase_output_power`` payload carries the real band and wins once it has
+        arrived - a phase rated 2000 W must not be shown a 2500 W ceiling.
+        """
+        band = phase_output_band(self._dev_id)
+        return band[0] if band is not None else self._attr_native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        """The high end the device advertises for one phase (see above)."""
+        band = phase_output_band(self._dev_id)
+        return band[1] if band is not None else self._attr_native_max_value
 
     @property
     def native_value(self) -> float | None:

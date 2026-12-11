@@ -283,9 +283,16 @@ its BATTERY caption. The drawn unit is a clean rectangle: no side panel, no
 feet.
 
   - SOLAR and BATTERY show **this unit's own** `pv_power` / `bat_power` (the
-    panel depicts the device itself); the corner callouts keep the system level
-    readings. The values are shown as they are — no zero padding — and clamp at
-    four digits (9999 W).
+    panel depicts the device itself), and so does every corner callout: PV and
+    the battery reading fall back to `system_pv_power` / `system_battery_power`
+    only when the device level field is missing (`unknown`).
+    `sys_pv_p` is the firmware's `HmGetPvTotal()` — the DC inputs of **every
+    unit in the group** — so printing it here contradicted the rest of the
+    drawing, which is all device level: on a three-unit site it read 298 W
+    (98.0 + 95.9 + 104.2) beside an 820 W on-grid port measured on this unit
+    alone. The group total belongs on the System page, where
+    `custom:hoymiles-power-flow` draws it. The values are shown as they are —
+    no zero padding — and clamp at four digits (9999 W).
   - **The chevrons are the charge / discharge indicator**: charging draws the
     left one, discharging the right one, both in white, and an idle battery
     draws neither. Charging is negative battery power, matching the firmware.
@@ -693,13 +700,29 @@ title: 设备控制
 | Fan | off / auto / manual, and the target levels | `<dev_id>/fan/set` (object, partial allowed) |
 | Power limits | output, input, per-phase, feed-in | `number/<dev_id>/output_power/set`, `input_power/set`, `phase_output_power/set`, `<dev_id>/feed_power/set` |
 | Heating | off / power / temperature, and the target packs | `<dev_id>/heat/set` (object, partial allowed) |
-| EMS mode | the mode picker; hosts the TOU editor while the unit is in `tou_plan` | `select/<dev_id>/ems_mode/command` |
+| EMS mode | the mode picker; hosts the TOU editor while the unit is in `tou_plan`. Only drawn when a mode besides `general` is discovered - see below | `select/<dev_id>/ems_mode/command` |
 | Target power | signed setpoint, plus the repeating timer | `number/<dev_id>/power_ctrl/set` |
 | Virtual meter | power and energy setpoints | `number/<dev_id>/meter_ctrl/set` (object) |
 | Fine control | grid power, PV power and the cut-offs | `<dev_id>/fine_ctrl/set` (object) |
 
 The cut-off SOC card keeps charge above discharge by at least 10 %, so the two
 handles stop before they meet.
+
+### The EMS card needs a mode to offer
+
+`ems_mode/config` is a **baseline, not a control**: every unit publishes it,
+including a slave, and on a slave the payload lists `general` and nothing else
+(§7/§9/§11/§13/§15 are 主机/单机). Drawing the card there produced one button that
+was already pressed, under a sentence telling the reader to switch to another
+mode the unit does not have.
+
+So the card is only drawn when the discovered options contain something besides
+`general`. It comes back on its own when that changes — a promoted unit, or a
+firmware that reports the full list — without anything else being reconfigured.
+
+The single exception is a unit that *reports* a system level mode while only
+being able to pick `general`: the card then stays, because its note ("this is a
+system level mode, set on the master") is the explanation for that state.
 
 ### The setpoint timer runs inside Home Assistant
 
@@ -843,10 +866,11 @@ the device, and refuses to send a table whose mapping it has not established.
    | pc W | Charge power ceiling (defaults to `1000`) |
    | pd W | Discharge power ceiling (defaults to `1000`) |
 
-   > **Segments are chained.** A segment's start can only be picked at or after the previous
-   > segment's end, and a new segment continues exactly where the last one stopped. Moving one
-   > end drags the following segments along, so "end before start" and "overlapping ranges" —
-   > the two things the device rejects — cannot be produced.
+   > **Only the segment you edit moves.** Its start offers nothing earlier than the previous
+   > segment's end and its end offers nothing later than the next segment's start, so
+   > "end before start" and "overlapping ranges" — the two things the device rejects — cannot
+   > be produced, without a neighbour ever being rewritten. A new segment still continues
+   > exactly where the last one stopped.
    >
    > **An end of `24:00` fills the day**: *+ Add segment* greys out as soon as any segment ends
    > there. To run one segment for the whole day, set its end to `24:00`.
@@ -905,13 +929,20 @@ As soon as anything is edited without being saved an `unsaved changes` chip
 appears, and *Reload from device* turns into *Discard & reload* — a second click
 is needed before the draft is replaced with what the device holds.
 
-### Chained segments and 24:00
+### Editing one segment and 24:00
 
-- Start and end are **dropdowns**, not free text. A start only offers slots at or after the
-  previous segment's end; an end only offers slots later than its own start, up to `24:00`.
-- A later start is still selectable (that leaves a gap), but a start **inside** the previous
-  segment never is — so ack 3 (overlap) is impossible. An end that is not later than its own
-  start is impossible too, so ack 9 cannot happen either.
+- Start and end are **dropdowns**, not free text. Each one is limited to *this* segment's
+  window: a start offers slots from the previous segment's end up to one slot before the next
+  segment's start; an end offers slots from one slot after its own start up to the next
+  segment's start (or `24:00` for the last one).
+- **Editing a segment never rewrites another one.** Shortening an end leaves a gap; lengthening
+  is only possible up to the next segment's start. Overlaps — what the device answers with
+  ack 3 — cannot be built, and an end that is not later than its own start (ack 9) is
+  impossible too.
+- A gap between two segments is legal on the device, so it is legal here: nothing forces the
+  day to be contiguous.
+- The value already held is always kept in the list, so a plan read back from an older draft
+  that overlaps can still be repaired one row at a time instead of showing an empty picker.
 - `24:00` is an end-only label for firmware slot `96`. It is never rendered as `00:00` again —
   that spelling is exactly what caused the old "store 96, show 00:00, save 0, ack 9" bug.
 - Deleting a segment in the middle leaves the following ones on their own times (a gap is

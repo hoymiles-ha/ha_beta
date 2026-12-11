@@ -102,14 +102,18 @@ class HoymilesConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _async_discover(self) -> list[str]:
         """Collect candidate device ids, family by family.
 
-        The two families have a different notion of "reachable", and mixing them
-        would change the storage picker for no reason:
+        Both families are recognised from the topics a unit proves itself on,
+        never from a single discovery config (a config describes one optional
+        control, so binding discovery to it would hide a unit that simply lacks
+        that control):
 
-        * a **storage** unit is offered from its retained discovery config, which
-          is what this flow has always done;
-        * a **micro inverter** is only offered while its per-second
-          ``quick/state`` stream is running, so an unplugged inverter drops out
-          of the picker instead of lingering there forever on a retained config.
+        * a **storage** unit is offered when either its retained
+          ``attributes`` document or its 1 s ``quick/state`` heartbeat is seen,
+          so an offline unit is still remembered while a freshly booted one is
+          caught immediately;
+        * a **micro inverter** is offered while its per-second ``quick/state``
+          stream is running, so an unplugged inverter drops out of the picker
+          instead of lingering there forever on a retained message.
         """
         from .const import is_inverter_dev_id  # noqa: PLC0415
         from .inverter import mqtt_util as inverter_mqtt_util  # noqa: PLC0415
@@ -121,7 +125,8 @@ class HoymilesConfigFlow(ConfigFlow, domain=DOMAIN):
         ]
         inverters = await inverter_mqtt_util.async_discover_dev_ids(self.hass)
 
-        # A live storage unit shows up in both lists; keep the first occurrence.
+        # A micro inverter's ``quick/state`` matches the storage wildcard too, so
+        # an id can appear in both lists; keep the first occurrence.
         merged: list[str] = []
         for dev_id in storage + inverters:
             if dev_id not in merged:

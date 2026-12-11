@@ -23,6 +23,15 @@
  * the switch is re-inserted from a `MutationObserver` and from Home Assistant's
  * `location-changed` event rather than being placed once.
  *
+ * **Only on views that use our cards.**  The switch exists to switch *our* cards,
+ * so a view that holds none of them gets no switch: users who own no Hoymiles
+ * hardware would otherwise see a language dropdown on every dashboard they own.
+ * The answer comes from the view's own configuration (`lovelace.config.views`),
+ * which is readable synchronously, so the question is asked **before** inserting
+ * and nothing is ever added only to be taken out again - that is what keeps the
+ * switch from flickering.  A view it cannot judge (a strategy view, an older
+ * frontend) keeps the switch, so the control is never lost by accident.
+ *
  * **One switch per toolbar.**  The micro-inverter package (`hoymiles_g2`) injects
  * its own `hm-g2-lang-switch` for the same slot, because it also runs where no
  * storage entry exists.  Both use the same `localStorage` key and the same
@@ -154,7 +163,134 @@
     const shadow = hui && hui.shadowRoot;
     if (!shadow) return null;
     const items = shadow.querySelector(".header .toolbar .action-items");
-    return items ? { shadow, items } : null;
+    return items ? { shadow, items, hui } : null;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Which views the switch belongs to
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Is the switch useful on the view that is open right now?
+   *
+   * It is only useful to a reader looking at Hoymiles content, but it used to be
+   * injected into **every** Lovelace view - including the dashboards of users
+   * who own no Hoymiles hardware at all, where a permanent language dropdown
+   * beside the Edit button is clutter, and worse on a phone.
+   *
+   * The fix is to ask the view's own configuration first.  `hui-root` keeps it
+   * in memory (`lovelace.config.views`), so the answer is available
+   * synchronously and **before** anything is inserted - which is what keeps a
+   * view without our cards from ever seeing the switch appear and disappear.
+   */
+  const CARD_PREFIX = "hoymiles-";
+
+  /** Is `card` one of ours? Wrapper cards and stacked cards are followed. */
+  function cardIsOurs(card, depth) {
+    if (!card || typeof card !== "object" || depth > 6) return false;
+    const type = typeof card.type === "string" ? card.type : "";
+    if (type.indexOf(CARD_PREFIX) === 0) return true;
+    if (type.indexOf("custom:" + CARD_PREFIX) === 0) return true;
+    if (cardIsOurs(card.card, depth + 1)) return true;
+    if (Array.isArray(card.cards)) {
+      for (let i = 0; i < card.cards.length; i += 1) {
+        if (cardIsOurs(card.cards[i], depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Does this view configuration contain one of our cards?
+   *
+   * `undefined` means "cannot tell" - a strategy view builds its cards at
+   * runtime, so its configuration holds no card list at all.
+   */
+  function viewHasOurCards(view) {
+    if (!view || typeof view !== "object") return false;
+    if (view.strategy) return undefined;
+    if (Array.isArray(view.cards)) {
+      for (let i = 0; i < view.cards.length; i += 1) {
+        if (cardIsOurs(view.cards[i], 0)) return true;
+      }
+    }
+    /* A view may also be a grid of `sections`, each holding the cards - in that
+       case `view.cards` is simply absent. */
+    if (Array.isArray(view.sections)) {
+      for (let i = 0; i < view.sections.length; i += 1) {
+        const section = view.sections[i];
+        if (!section || !Array.isArray(section.cards)) continue;
+        for (let j = 0; j < section.cards.length; j += 1) {
+          if (cardIsOurs(section.cards[j], 0)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** The open view's configuration, `undefined` when it cannot be read. */
+  function currentView(hui) {
+    const lovelace = hui && hui.lovelace;
+    const views = lovelace && lovelace.config && lovelace.config.views;
+    if (!Array.isArray(views)) return undefined;
+    let index = hui._curView;
+    if (!Number.isInteger(index) || index < 0 || index >= views.length) {
+      /* The index is an implementation detail; the URL is the public hint. */
+      const tail = String(location.pathname || "").replace(/\/+$/, "").split("/").pop();
+      index = -1;
+      for (let i = 0; i < views.length; i += 1) {
+        if (views[i] && views[i].path === tail) { index = i; break; }
+      }
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= views.length) {
+      return undefined;
+    }
+    return views[index] || undefined;
+  }
+
+  /* The answer is recomputed only when the view configuration object or the
+     open view changes: the cards push values every second, and their DOM
+     mutations reach `place()` on every animation frame. */
+  let answerConfig = null;
+  let answerView = null;
+  let answerValue = true;
+
+  /**
+   * May the switch be shown on the open view?
+   *
+   * `true` when it cannot be decided - an older frontend without `lovelace` on
+   * `hui-root`, a strategy view, or a moment before the configuration arrives.
+   * Erring towards showing keeps the control available instead of silently
+   * losing it.
+   */
+  function wanted(hui) {
+    const lovelace = hui && hui.lovelace;
+    const config = (lovelace && lovelace.config) || null;
+    const view = currentView(hui);
+    if (view === undefined) return true;
+    if (config === answerConfig && view === answerView) return answerValue;
+    const answer = viewHasOurCards(view);
+    answerConfig = config;
+    answerView = view;
+    answerValue = answer === undefined ? true : answer;
+    return answerValue;
+  }
+
+  /**
+   * An identity for "the view that is open right now".
+   *
+   * Used to hold the decision back for one frame after a navigation: on that
+   * first frame the panel may still be showing the previous view, and deciding
+   * then could insert a switch the next frame has to take out again.
+   */
+  function viewIdentity(hui) {
+    const lovelace = hui && hui.lovelace;
+    const index = hui && Number.isInteger(hui._curView) ? hui._curView : -1;
+    return [
+      (lovelace && lovelace.urlPath) || "",
+      String(location.pathname || ""),
+      index,
+    ].join("|");
   }
 
   /** Put the switch in the toolbar. Idempotent: safe to call as often as we like. */
@@ -176,6 +312,26 @@
     const foreign = found.items.querySelector(
       'select[aria-label="Language"]:not(.' + SELECT_CLASS + ')',
     );
+
+    /* Hold the decision back for one frame after a navigation.  The header is
+       rebuilt before the panel has swapped its content, so on that first frame
+       the configuration read here can still be the *previous* view's - and a
+       switch inserted on that reading would have to come straight back out. */
+    const identity = viewIdentity(found.hui);
+    if (identity !== settledFor) {
+      settledFor = identity;
+      schedule();
+      return true;
+    }
+
+    /* Ask before inserting.  On a dashboard that carries none of our cards the
+       switch has no reason to be there, and deciding first is what keeps it
+       from flickering: nothing is ever added and then removed. */
+    if (!wanted(found.hui)) {
+      if (ours) ours.remove();
+      return true;
+    }
+
     if (foreign) {
       if (ours) ours.remove();
       return true;
@@ -193,6 +349,8 @@
   const hooked = new WeakSet();
   let queued = false;
   let retryTimer = 0;
+  /* The view identity the last decision was made for; see `place()`. */
+  let settledFor = "";
 
   /** Coalesce a burst of mutations into one placement per frame. */
   function schedule() {

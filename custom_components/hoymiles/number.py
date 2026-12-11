@@ -102,7 +102,7 @@ from .const import (
     device_family,
 )
 from .coordinator import HoymilesCoordinator
-from .discovery_override import FirmwareDiscoveryPatcher
+from .discovery_override import FirmwareDiscoveryPatcher, phase_output_band
 
 
 def _number(value: Any) -> float | None:
@@ -649,15 +649,43 @@ class HoymilesNumber(
     def _heat_mode(self) -> str | None:
         return _heat_mode(self.coordinator)
 
-    # --- virtual meter / per phase limits: the device owns the band ---------
-    # §11 puts ``min`` / ``max`` / ``step`` / unit into ``controls.<key>`` of the
-    # meta topic, so the slider follows the device instead of a constant that
-    # goes stale the moment a model or a firmware changes it.  §27 / §31 use the
-    # same shape for the two per phase limit groups (their ``max`` "随系统类型变化").
-    def _meta_bound(self, name: str, fallback: float) -> float:
+    # --- virtual meter / per phase limits / fan / heat / fine control -------
+    # The device declares every one of these bands in its own ``meta`` topic, so
+    # the entity follows it instead of a constant that goes stale the moment a
+    # model or a firmware changes it (§11 ``controls.<key>``, §27/§31 per phase,
+    # §37/§38 fan levels, §39/§40 the heater's range per mode, §41/§42 fine
+    # control).  The shape is not the same in all of them - see `_meta_node`.
+    def _meta_node(self) -> dict[str, Any] | None:
+        """The ``controls`` node that carries this entity's range, if there is one.
+
+        Three shapes exist:
+
+        * flat - ``controls.<key>.{min,max,step}``: virtual meter, the two per
+          phase limit groups, feed-in, fine control;
+        * fan - ``controls.target.fields.<pcs|bat>.{min,max,step}``, because one
+          object owns two levels;
+        * heater - ``controls.param.range_by_mode.<power|temp>.{min,max,step}``,
+          because one scalar means watts or degrees depending on the mode.
+        """
         entry = self.coordinator.group_control(
             self.entity_description.meta_source, self.entity_description.control
         )
+        if not isinstance(entry, dict):
+            return None
+        group = self.entity_description.group
+        if group == "fan":
+            fields = entry.get("fields")
+            node = fields.get(self.entity_description.field) if isinstance(fields, dict) else None
+            return node if isinstance(node, dict) else None
+        if group == "heat":
+            by_mode = entry.get("range_by_mode")
+            mode = self._heat_mode() or "power"
+            node = by_mode.get(mode) if isinstance(by_mode, dict) else None
+            return node if isinstance(node, dict) else None
+        return entry
+
+    def _meta_bound(self, name: str, fallback: float) -> float:
+        entry = self._meta_node()
         value = entry.get(name) if isinstance(entry, dict) else None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return float(fallback)
@@ -666,13 +694,33 @@ class HoymilesNumber(
     def _band_from_meta(self) -> bool:
         """Whether this entity's range is declared by its ``meta`` topic."""
         return self.entity_description.group in (
-            "meter", "phase_input", "phase_house_in", "feed"
+            "meter", "phase_input", "phase_house_in", "feed",
+            "fan", "heat", "fine",
         )
+
+    def _phase_output_band(self) -> tuple[float, float] | None:
+        """The per-phase output band the device advertises, if it has said.
+
+        The three §24 numbers are created by this integration rather than by MQTT
+        discovery, so their range used to be the constants in ``const.py``
+        (100..2500).  A phase that holds one/two-generation storage is rated
+        2000 W, and the device says exactly that in its own
+        ``phase_output_power`` discovery payload - so that band wins once it
+        arrives.  The card reads these attributes to draw, and to clamp, the
+        three sliders.
+        """
+        if self.entity_description.group != "phase":
+            return None
+        return phase_output_band(self._dev_id)
 
     @property
     def native_min_value(self) -> float:
         if self.entity_description.group == "heat":
-            return HEAT_TEMP_MIN if self._heat_mode() == "temp" else HEAT_POWER_MIN
+            fallback = HEAT_TEMP_MIN if self._heat_mode() == "temp" else HEAT_POWER_MIN
+            return self._meta_bound("min", fallback)
+        band = self._phase_output_band()
+        if band is not None:
+            return band[0]
         if self._band_from_meta():
             return self._meta_bound("min", self.entity_description.native_min_value)
         return self.entity_description.native_min_value
@@ -680,7 +728,11 @@ class HoymilesNumber(
     @property
     def native_max_value(self) -> float:
         if self.entity_description.group == "heat":
-            return HEAT_TEMP_MAX if self._heat_mode() == "temp" else HEAT_POWER_MAX
+            fallback = HEAT_TEMP_MAX if self._heat_mode() == "temp" else HEAT_POWER_MAX
+            return self._meta_bound("max", fallback)
+        band = self._phase_output_band()
+        if band is not None:
+            return band[1]
         if self._band_from_meta():
             return self._meta_bound("max", self.entity_description.native_max_value)
         return self.entity_description.native_max_value
@@ -696,9 +748,7 @@ class HoymilesNumber(
         if self.entity_description.group == "heat":
             return "°C" if self._heat_mode() == "temp" else UnitOfPower.WATT
         if self._band_from_meta():
-            entry = self.coordinator.group_control(
-                self.entity_description.meta_source, self.entity_description.control
-            )
+            entry = self._meta_node()
             unit = entry.get("unit_of_measurement") if isinstance(entry, dict) else None
             return unit if isinstance(unit, str) and unit else \
                 self.entity_description.native_unit_of_measurement

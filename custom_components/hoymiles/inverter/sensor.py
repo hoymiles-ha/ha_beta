@@ -594,11 +594,13 @@ def _alarm_items(data: dict[str, Any]) -> list[dict[str, Any]] | None:
         # "time": "26-11-19 09:47", "code": "402"}]}``.  Every alarm item is
         # shaped the same way, so the field is carried for all codes - a code
         # that is about the unit itself simply reports that unit's own serial.
+        #
+        # A serial the device does not have is padded to ``"000000000000"``
+        # rather than dropped, so the key being present proves nothing on its
+        # own; only a serial with a non-zero digit is carried through.
         sn = item.get("sn")
-        if not isinstance(sn, str) or not sn.strip():
-            sn = None
-        else:
-            sn = sn.strip()
+        sn = sn.strip() if isinstance(sn, str) else ""
+        sn = sn if sn and any(char != "0" for char in sn) else None
         decoded.append(
             {
                 "code": code,

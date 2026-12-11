@@ -269,9 +269,42 @@ def _patch_measurement(dev_id: str, payload: dict[str, Any]) -> bool:
     return True
 
 
+# What the device says one phase can deliver, per device id.  Filled from the
+# firmware's own ``phase_output_power`` discovery payload (see
+# :func:`_patch_phase_output`); read by the per-phase number entities, whose
+# range is otherwise a constant in ``const.py``.
+_PHASE_OUTPUT_BAND: dict[str, tuple[float, float]] = {}
+
+
+def phase_output_band(dev_id: str) -> tuple[float, float] | None:
+    """The ``(min, max)`` one phase advertises, or ``None`` before it says."""
+    return _PHASE_OUTPUT_BAND.get(dev_id)
+
+
+def _remember_phase_band(dev_id: str, payload: dict[str, Any]) -> None:
+    """Record ``min``/``max`` from a ``phase_output_power`` discovery payload."""
+    low = payload.get("min")
+    high = payload.get("max")
+    if isinstance(low, bool) or isinstance(high, bool):
+        return
+    if not isinstance(low, (int, float)) or not isinstance(high, (int, float)):
+        return
+    if high <= low:
+        return
+    _PHASE_OUTPUT_BAND[dev_id] = (float(low), float(high))
+
+
 def _patch_phase_output(dev_id: str, payload: dict[str, Any]) -> bool:
     """Make the firmware's phase output number usable (P0-2)."""
-    del dev_id
+    # The per-phase entities the card drives are created by this integration,
+    # not by MQTT discovery, so their range cannot come from the discovery
+    # registry - it was a constant.  This payload is the only place the device
+    # says how much one phase can really deliver: a unit whose phases hold
+    # one/two-generation storage advertises `min: 100, max: 2000` while the
+    # constant says 2500, and the card then drew the wrong band and accepted a
+    # setpoint above the real ceiling.  Remember it before the early return, so
+    # the band is recorded even when the payload needs no other repair.
+    _remember_phase_band(dev_id, payload)
     if payload.get("command_template"):
         return False
 

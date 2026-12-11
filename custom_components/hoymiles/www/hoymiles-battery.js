@@ -521,6 +521,24 @@ function _hmBatteryRegister() {
       <rect x="0" y="0" width="24" height="24" rx="6" fill="#cfd4da"/>
       <circle cx="12" cy="10" r="4.2" fill="#3b4149"/>
       <rect x="10" y="14" width="4" height="7" rx="2" fill="#3b4149"/>`,
+
+    /* A thermometer: the bulb and the stem, drawn in one colour.  This is the
+     * glyph the vendor app puts beside the pack temperature, and it is used
+     * here as the badge of the temperature readout on the two photo chassis
+     * (the 1920 AC and the MS-A2), whose left hand pack callout - which used
+     * to carry the temperature - has been removed in favour of that readout.
+     *
+     * Strokes rather than a filled silhouette, like the sun beside it: at the
+     * size the card draws, a filled thermometer reads as a blob on a stick.
+     * The mercury column is a separate line so it can take the accent colour
+     * while the outline stays neutral, exactly like a real thermometer. */
+    thermometer: (c) => `
+      <g stroke="${c}" stroke-width="1.9" stroke-linecap="round" fill="none">
+        <path d="M9.2 14.6V5.1a2.8 2.8 0 0 1 5.6 0v9.5a4.6 4.6 0 1 1-5.6 0z"/>
+      </g>
+      <path d="M12 9.5v6.2" stroke="${c}" stroke-width="1.9"
+        stroke-linecap="round" opacity="0.55"/>
+      <circle cx="12" cy="17.6" r="2.1" fill="${c}"/>`,
   };
 
   /* Colour and optical size per corner icon.  Sizes are the side of the box in
@@ -529,10 +547,12 @@ function _hmBatteryRegister() {
   const CORNER_COLORS = {
     sun: "#f5a623",
     socket: "#cfd4da",
+    thermometer: "#f5a623",
   };
   const CORNER_SIZE = {
     sun: 31,
     socket: 36,
+    thermometer: 30,
   };
 
   /* Vertical nudge per corner icon, in viewBox units.
@@ -545,6 +565,7 @@ function _hmBatteryRegister() {
   const CORNER_DY = {
     sun: 2.5,
     socket: 0,
+    thermometer: 1.5,
   };
 
   const HEADER_GAP = 84;   // space between the stack and the bottom row
@@ -1117,8 +1138,8 @@ function _hmBatteryRegister() {
   // The black screen, as a fraction of the photo.  Measured, not guessed.
   const FLAT_DISP = { x0: 0.3116, x1: 0.6860, y0: 0.3429, y1: 0.5190 };
   // Where the front face starts (lid + black band, from the photo).  Only used
-  // to place the pack callout and the optional fan, whose positions were tuned
-  // against the earlier drawing and still line up with the artwork.
+  // to anchor the optional fan and the drawing's `bodyTop`, whose position was
+  // tuned against the earlier drawing and still lines up with the artwork.
   const FLAT_FACE_TOP = 43;
 
   /* ------------------------------------------------------------------ *
@@ -1130,9 +1151,10 @@ function _hmBatteryRegister() {
    *
    * The unit shows its state of charge in the black strip on the front face,
    * and unlike the 1920 AC that strip fills **upward** - so the overlay is a
-   * vertical bar, not a horizontal one.  No number is painted on the body: the
-   * pack callout on the left already carries the state of charge, and a second,
-   * much larger figure two centimetres away only competes with it.
+   * vertical bar, not a horizontal one.  The figure is painted on the strip
+   * itself (white, whole number) because this unit has no screen of its own,
+   * and there is no pack callout on this chassis any more to carry it - the
+   * pack temperature is a corner readout instead (see `_svg`).
    *
    * Measured from the 634 x 652 source:
    *   strip    x 200..273   y  92..319   (the whole dark panel)
@@ -1173,6 +1195,7 @@ function _hmBatteryRegister() {
     const parts = [];
 
     const faceTop = top + FLAT_FACE_TOP;
+    void active;
 
     // ---- the case: the photo alone, its backdrop already transparent ----
     parts.push(`<image href="${FLAT_IMAGE}" x="${x}" y="${top}"
@@ -1211,33 +1234,11 @@ function _hmBatteryRegister() {
         text-anchor="middle" font-size="13.5" font-weight="600"
         font-family="${PANEL_MONO}" fill="#f2f6fa">${pct == null ? "--" : `${pct.toFixed(1)}%`}</text>`);
 
-    /* The single pack callout, on the left.  The dot is placed 60 units in from
-       the left face: far enough that the leader line reads as a leader rather
-       than a stub through the cap, still well clear of the display. */
-    const pack = active && active[0];
-    if (pack) {
-      const cy = faceTop + (bottom - faceTop) * 0.44;
-      const dotX = x + 62;
-      const edgeX = LEFT_BOX_X + CALLOUT_W;
-      const heat = HEAT_KINDS[pack.heat] || null;
-      const calloutH = heat ? CALLOUT_H_HEAT : CALLOUT_H;
-      const boxY = cy - calloutH / 2;
-      const titleY = heat ? boxY + 17 : cy - 6;
-      const valueY = heat ? boxY + 38 : cy + 15;
-      parts.push(`<line x1="${edgeX}" y1="${cy}" x2="${dotX}" y2="${cy}"
-        stroke="${DOT_COLOR}" stroke-width="1.8"/>`);
-      parts.push(`<circle cx="${dotX}" cy="${cy}" r="5" fill="${DOT_COLOR}"
-        stroke="#fff" stroke-width="1.6"/>`);
-      parts.push(`<g class="bat-call">
-        <rect x="${LEFT_BOX_X}" y="${boxY}" width="${CALLOUT_W}"
-          height="${calloutH}" rx="11" fill="rgba(56,61,70,0.88)"/>
-        <text x="${LEFT_BOX_X + 14}" y="${titleY}" class="bat-call-t">${esc(pack.label)}</text>
-        <text x="${LEFT_BOX_X + 14}" y="${valueY}" class="bat-call-v">${pack.soc == null ? "--" : `${pack.soc.toFixed(2)}%`}<tspan
-          class="bat-call-temp" dx="9">${pack.temp == null ? "--" : `${pack.temp.toFixed(1)}°C`}</tspan></text>
-        ${heat ? heatPill(LEFT_BOX_X + 14, boxY + 46, heat,
-          pack.heatText, pack.heatHint) : ""}
-      </g>`);
-    }
+    /* No pack callout on this chassis.  The unit shows its state of charge on
+       its own screen, so a second figure beside it only repeated it, and the
+       one thing the callout carried that the screen does not - the pack
+       temperature - is drawn as a corner readout instead (see `_svg`), in
+       line with the grid port readout at the opposite corner. */
 
     /* A fan, if this unit ever reports one: against the right face, below the
        two connectors.  The model drawn here has none (its `fan_actual` is 255),
@@ -1255,6 +1256,7 @@ function _hmBatteryRegister() {
     const top = HEAD_TOP;
     const bottom = top + MSA2_H;
     const parts = [];
+    void active;
 
     // ---- the cabinet: the photo alone, its backdrop already transparent ----
     parts.push(`<image href="${MSA2_IMAGE}" x="${x}" y="${top}"
@@ -1284,33 +1286,25 @@ function _hmBatteryRegister() {
       </g>`);
     }
 
-    /* The single pack callout, on the left.  The dot sits inside the front
-       face and clear of the strip, so the leader line never crosses the
-       display. */
-    const pack = active && active[0];
-    if (pack) {
-      const cy = top + MSA2_H * 0.52;
-      const dotX = x + 46;
-      const edgeX = LEFT_BOX_X + CALLOUT_W;
-      const heat = HEAT_KINDS[pack.heat] || null;
-      const calloutH = heat ? CALLOUT_H_HEAT : CALLOUT_H;
-      const boxY = cy - calloutH / 2;
-      const titleY = heat ? boxY + 17 : cy - 6;
-      const valueY = heat ? boxY + 38 : cy + 15;
-      parts.push(`<line x1="${edgeX}" y1="${cy}" x2="${dotX}" y2="${cy}"
-        stroke="${DOT_COLOR}" stroke-width="1.8"/>`);
-      parts.push(`<circle cx="${dotX}" cy="${cy}" r="5" fill="${DOT_COLOR}"
-        stroke="#fff" stroke-width="1.6"/>`);
-      parts.push(`<g class="bat-call">
-        <rect x="${LEFT_BOX_X}" y="${boxY}" width="${CALLOUT_W}"
-          height="${calloutH}" rx="11" fill="rgba(56,61,70,0.88)"/>
-        <text x="${LEFT_BOX_X + 14}" y="${titleY}" class="bat-call-t">${esc(pack.label)}</text>
-        <text x="${LEFT_BOX_X + 14}" y="${valueY}" class="bat-call-v">${pack.soc == null ? "--" : `${pack.soc.toFixed(2)}%`}<tspan
-          class="bat-call-temp" dx="9">${pack.temp == null ? "--" : `${pack.temp.toFixed(1)}°C`}</tspan></text>
-        ${heat ? heatPill(LEFT_BOX_X + 14, boxY + 46, heat,
-          pack.heatText, pack.heatHint) : ""}
-      </g>`);
-    }
+    /* The reading, in white, on the strip.  The 1920 AC prints it on its own
+       screen; this unit has no screen, so with the pack callout gone the
+       number is painted on the gauge itself - centred in the strip, so it
+       keeps one place whatever the level is and never jumps around as the
+       second-by-second reading wobbles.  A dark halo under the glyphs keeps
+       it legible both on the dark empty track and on the green fill.  The
+       strip is only 26 wide, so the figure is a whole number at 10 px - the
+       widest label, "100%", is then about 24 units and stays inside it; a
+       decimal would not fit whatever the font. */
+    const labelSize = 10;
+    const labelY = (barTop + barH / 2 + labelSize * 0.36).toFixed(1);
+    parts.push(`<text x="${(barX + barW / 2).toFixed(1)}" y="${labelY}"
+        text-anchor="middle" font-size="${labelSize}" font-weight="600"
+        font-family="${PANEL_MONO}" fill="#f2f6fa"
+        stroke="rgba(0,0,0,0.55)" stroke-width="1.6" paint-order="stroke"
+        pointer-events="none">${pct == null ? "--" : `${Math.round(pct)}%`}</text>`);
+
+    /* No pack callout on this chassis either - the pack temperature is drawn
+       as a corner readout instead, the same as on the 1920 AC. */
 
     if (fans && fans.pcs != null) {
       parts.push(fanIndicator("pcs", { cx: x + MSA2_W + 10, cy: top + 58 },
@@ -2137,15 +2131,25 @@ function _hmBatteryRegister() {
          entity exist" instead froze a charging slave at 0.0 W, because the
          entity does exist there and simply never gets a value.
 
-         **The battery reading is device level first, though.**  This drawing
-         depicts *this unit*, and the corner callout prints `bat_sts` - also this
-         unit's own state - right next to the number.  Taking the system total
-         there made a master that was merely standing by read "365 W ·
-         battery standby": the 365 W was its slave charging, while the caption
-         came from the master's own `bat_sts`.  `sys_bat_p` is only the safety
-         net, for a firmware that does not publish the device level field. */
+         **Both readings are device level first, though.**  This drawing depicts
+         *this unit*: its own pack stack, its own ports, its own status caption.
+         A system level number in a corner of it can only contradict the rest of
+         the panel, and it did:
+
+         * `battery` - the corner callout prints `bat_sts` - also this unit's own
+           state - right next to the number, so a master that was merely standing
+           by read "365 W · battery standby" whenever a slave charged.
+         * `pv` - `sys_pv_p` (sensor.py `q("sys_pv_p")`) is the firmware's
+           `HmGetPvTotal()`, the DC inputs of **every unit in the group**.  On a
+           three-unit site it read 298 W (98.0 + 95.9 + 104.2) beside a 820 W
+           on-grid port and 722 W of battery discharge - all device level, all
+           from this one unit - so the picture added up to nothing.
+
+         `system_*` is only the safety net, for a firmware that does not publish
+         the device level field.  The System page is where the group total
+         belongs, and `hoymiles-power-flow` keeps reading `sys_*` throughout. */
       let battery = this._firstRead(["bat_power", "system_battery_power"], 0);
-      let pv = this._firstRead(["system_pv_power", "pv_power"], 0);
+      let pv = this._firstRead(["pv_power", "system_pv_power"], 0);
 
       const gridOn = this._read("grid_on_power", 0);
       const gridOff = this._read("grid_off_power", 0);
@@ -2359,8 +2363,10 @@ function _hmBatteryRegister() {
     /* --------------------------- the diagram --------------------------- */
 
     _svg(d) {
-      // The head shows this unit's own readings, the corner callouts the system
-      // level ones - the panel draws the device itself, not the whole system.
+      // Both the head and the corner callouts show *this unit's* readings - the
+      // panel draws the device itself, not the whole system.  See the note on
+      // `pv` / `battery` in `render()`: a system level `sys_pv_p` here read 298 W
+      // (three units summed) beside an 820 W on-grid port from this unit alone.
       //
       // `_hasPv()` is false on an AC coupled model: the unit has no PV input, so
       // its sun corner, its PV readout and its PV connector are all left out
@@ -2410,11 +2416,31 @@ function _hmBatteryRegister() {
             <stop offset="1" stop-color="#16181b"/>
           </linearGradient>`;
 
+      /* The two photo chassis have no pack callout any more, so the pack
+         temperature - the one thing the callout carried that the unit's own
+         display does not - becomes a corner readout at the top left, on the
+         same line as the grid port readout at the top right.  Only the first
+         pack is shown: both of these models are single pack units.
+
+         Both models are AC coupled and normally have no PV readout, so the
+         temperature simply takes the top left slot.  A card configured by hand
+         with `show_pv: true` would put the PV reading there as well, so in
+         that case the temperature drops one row below it rather than on top
+         of it. */
+      const photoChassis = chassis === "flat" || chassis === "msa2";
+      const pack = photoChassis && d.packs && d.packs[0] ? d.packs[0] : null;
+      const tempText = pack && pack.temp != null
+        ? `${pack.temp.toFixed(1)}°C`
+        : "--";
+      const tempY = hasPv ? 46 + 40 : 46;
+
       return `<svg viewBox="0 0 ${VB_W} ${totalH}" preserveAspectRatio="xMidYMid meet"
                    xmlns="http://www.w3.org/2000/svg" role="img">
         <defs>${defs}</defs>
         ${this._flowPaths(d, bottom, bottomY)}
         ${markup}
+        ${pack ? this._row(30, 62, "thermometer", tempText,
+          this._t("Temperature", "温度"), "start", tempY) : ""}
         ${hasPv ? this._row(30, 62, "sun", fmtW(d.pv), this._t("PV", "光伏"), "start") : ""}
         ${this._row(VB_W - 30, VB_W - 58, "socket", fmtW(d.gridOn),
           this._t("Grid port", "并网端口"), "end")}

@@ -141,6 +141,21 @@ function _hmAlarmsRegister() {
     return `20${hit[1]}-${hit[2]}-${hit[3]} ${hit[4]}:${hit[5]}`;
   }
 
+  /**
+   * The serial an alarm is about, or `""` when it carries none.
+   *
+   * §27 makes `sn` optional and the firmware writes it as 12 upper-case hex
+   * digits - the same form the device id uses (`MSA-280519991122`).  A zero
+   * serial is padded to `"000000000000"` rather than dropped, so the key being
+   * present says nothing on its own; anything without a non-zero digit counts
+   * as absent and the row is drawn without the suffix.
+   */
+  function hmSn(value) {
+    if (typeof value !== "string") return "";
+    const sn = value.trim();
+    return sn && /[^0]/.test(sn) ? sn : "";
+  }
+
   class HoymilesAlarms extends LitElement {
     static get properties() {
       return { _config: { type: Object }, _hass: { type: Object } };
@@ -409,17 +424,22 @@ function _hmAlarmsRegister() {
         `;
       }
 
-      const rows = alarms.map((item) => {
+      /* One row per alarm, in the order the device reported them: the code,
+         then what it means, then - when the alarm names a piece of hardware -
+         its serial in brackets behind the text.  A zero serial is no serial,
+         see `hmSn`. */
+      const row = (item) => {
         const code = item && item.code != null ? String(item.code) : "";
+        const sn = hmSn(item && item.sn);
         const name = this._alarmName(item);
         const time = hmStamp(item && item.time);
         return html`
           <div class="row">
             ${code ? html`<span class="code">${code}</span>` : html`<span></span>`}
-            <span class="nm">${name}</span>
+            <span class="nm">${name}${sn ? `(SN-${sn})` : ""}</span>
             ${time ? html`<span class="time">${time}</span>` : ""}
           </div>`;
-      });
+      };
 
       return html`
         <ha-card>
@@ -429,7 +449,7 @@ function _hmAlarmsRegister() {
           </div>
           ${alarms.length === 0
             ? html`<div class="none">${this._t("No active alarms", "当前无告警")}</div>`
-            : html`<div class="list">${rows}</div>`}
+            : html`<div class="list">${alarms.map(row)}</div>`}
           ${this._stale()
             ? html`<div class="stale" title=${
               this._t("The device only publishes the list when it changes, so this is what it last reported.",
