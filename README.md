@@ -200,8 +200,10 @@ control about a minute later.
    there.
 3. Edit a **day plan**. Add segments with a mode (force charge / PV charge /
    discharge), a time window in 15-minute steps, the charge/discharge stop SOCs and
-   the power ceilings. Segments are chained, so overlapping or reversed ranges cannot
-   be entered; an end of `24:00` fills the rest of the day.
+   the power ceilings. Each segment's time window is picked from a list limited to
+   the gap between its neighbours, so overlapping or reversed ranges cannot be
+   entered while editing one segment never rewrites another; an end of `24:00` fills
+   the rest of the day.
 4. Fill in the **week plan**: which day plan runs on each weekday. A day plan that no
    weekday points at is stored on the device but never runs.
 5. Press **Save & Activate**. The card switches the unit to `tou_plan`, sends the day

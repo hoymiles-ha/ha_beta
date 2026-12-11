@@ -843,10 +843,11 @@ the device, and refuses to send a table whose mapping it has not established.
    | pc W | Charge power ceiling (defaults to `1000`) |
    | pd W | Discharge power ceiling (defaults to `1000`) |
 
-   > **Segments are chained.** A segment's start can only be picked at or after the previous
-   > segment's end, and a new segment continues exactly where the last one stopped. Moving one
-   > end drags the following segments along, so "end before start" and "overlapping ranges" —
-   > the two things the device rejects — cannot be produced.
+   > **Only the segment you edit moves.** Its start offers nothing earlier than the previous
+   > segment's end and its end offers nothing later than the next segment's start, so
+   > "end before start" and "overlapping ranges" — the two things the device rejects — cannot
+   > be produced, without a neighbour ever being rewritten. A new segment still continues
+   > exactly where the last one stopped.
    >
    > **An end of `24:00` fills the day**: *+ Add segment* greys out as soon as any segment ends
    > there. To run one segment for the whole day, set its end to `24:00`.
@@ -905,13 +906,20 @@ As soon as anything is edited without being saved an `unsaved changes` chip
 appears, and *Reload from device* turns into *Discard & reload* — a second click
 is needed before the draft is replaced with what the device holds.
 
-### Chained segments and 24:00
+### Editing one segment and 24:00
 
-- Start and end are **dropdowns**, not free text. A start only offers slots at or after the
-  previous segment's end; an end only offers slots later than its own start, up to `24:00`.
-- A later start is still selectable (that leaves a gap), but a start **inside** the previous
-  segment never is — so ack 3 (overlap) is impossible. An end that is not later than its own
-  start is impossible too, so ack 9 cannot happen either.
+- Start and end are **dropdowns**, not free text. Each one is limited to *this* segment's
+  window: a start offers slots from the previous segment's end up to one slot before the next
+  segment's start; an end offers slots from one slot after its own start up to the next
+  segment's start (or `24:00` for the last one).
+- **Editing a segment never rewrites another one.** Shortening an end leaves a gap; lengthening
+  is only possible up to the next segment's start. Overlaps — what the device answers with
+  ack 3 — cannot be built, and an end that is not later than its own start (ack 9) is
+  impossible too.
+- A gap between two segments is legal on the device, so it is legal here: nothing forces the
+  day to be contiguous.
+- The value already held is always kept in the list, so a plan read back from an older draft
+  that overlaps can still be repaired one row at a time instead of showing an empty picker.
 - `24:00` is an end-only label for firmware slot `96`. It is never rendered as `00:00` again —
   that spelling is exactly what caused the old "store 96, show 00:00, save 0, ack 9" bug.
 - Deleting a segment in the middle leaves the following ones on their own times (a gap is

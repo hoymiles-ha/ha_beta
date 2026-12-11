@@ -2065,56 +2065,62 @@ function _hmTouRegister(litElement) {
     }
 
     /**
-     * Re-chain every segment after `index`.
+     * The window one segment may occupy, in quarter-hour slots.
      *
-     * Each following segment starts where the previous one ends, so moving one
-     * end drags the rest of the day along instead of leaving an overlap behind
-     * (which the device answers with ack 3). A segment that would run past
-     * midnight is dropped, because there is nowhere left for it to go.
+     * A segment owns its own times: editing one must not drag its neighbours
+     * along, so what keeps the day consistent is the *picker*. A segment may
+     * start no earlier than the previous one ends and has to finish no later
+     * than the next one starts, which makes an overlap - the case the device
+     * answers with ack 3 - impossible to build in the first place.
+     *
+     * A gap is legal (a plan read back from the device may have one), so the
+     * window only bounds the segment, it never has to be filled.
      */
-    _cascade(segments, index) {
-      const out = segments.slice(0, index + 1);
-      for (let i = index + 1; i < segments.length; i += 1) {
-        const prevTe = Number(out[out.length - 1].te);
-        if (prevTe >= TS_MAX) break;
-        const duration = Math.max(1, Number(segments[i].te) - Number(segments[i].ts));
-        out.push({ ...segments[i], ts: prevTe, te: Math.min(TS_MAX, prevTe + duration) });
-      }
-      return out;
+    _window(segments, index) {
+      const prev = index > 0 ? segments[index - 1] : null;
+      const next = index + 1 < segments.length ? segments[index + 1] : null;
+      const lo = Math.max(0, Math.min(TS_MAX, prev ? Number(prev.te) || 0 : 0));
+      /* `max(lo, ...)` keeps the range usable: a plan that already overlaps
+         (read back from an older draft) must still be editable row by row
+         instead of collapsing to an empty picker. */
+      const hi = Math.max(lo, Math.min(TS_MAX, next ? Number(next.ts) || 0 : TS_MAX));
+      return { lo, hi };
     }
 
     /**
-     * Apply one picked start time.
+     * Apply one picked start time, inside this segment's own window.
      *
-     * The dropdown only offers slots at or after the previous segment's end, so
-     * this can never produce the "start inside the previous segment" that the
-     * device rejects. Picking a later start is still allowed and simply leaves
-     * a gap, which is what a plan read back from the device is allowed to have.
+     * Only this segment moves. A later start shortens it - the end stays where
+     * it is - and a start that would reach the end pushes the end on by one
+     * slot, which is still inside the window because the picker never offers a
+     * start at or after the next segment.
      */
     _setStart(day, index, slot) {
       const segments = (this._draft.days[day] || []).slice();
-      const prevTe = index > 0 ? Number(segments[index - 1].te) : 0;
-      const ts = Math.max(prevTe, Math.min(TS_MAX - 1, Number(slot) || 0));
-      const te = Math.min(TS_MAX, Math.max(ts + 1, Number(segments[index].te) || 0));
+      const { lo, hi } = this._window(segments, index);
+      if (hi - lo < 1) return;                       // this slot has no room
+      const ts = Math.max(lo, Math.min(hi - 1, Math.max(0, Number(slot) || 0)));
+      const te = Math.max(ts + 1, Math.min(hi, Number(segments[index].te) || 0));
       segments[index] = { ...segments[index], ts, te };
-      this._draft = {
-        ...this._draft,
-        days: { ...this._draft.days, [day]: this._cascade(segments, index) },
-      };
+      this._draft = { ...this._draft, days: { ...this._draft.days, [day]: segments } };
       this._edited();
       this.requestUpdate();
     }
 
-    /** Apply one picked end time and push the following starts along. */
+    /**
+     * Apply one picked end time, inside this segment's own window.
+     *
+     * The following segments keep their own times, so shortening a segment
+     * leaves a gap (legal) instead of moving everything after it.
+     */
     _setEnd(day, index, slot) {
       const segments = (this._draft.days[day] || []).slice();
+      const { hi } = this._window(segments, index);
       const ts = Number(segments[index].ts) || 0;
-      const te = Math.min(TS_MAX, Math.max(ts + 1, Number(slot) || 0));
+      const picked = Math.max(0, Math.min(TS_MAX, Number(slot) || 0));
+      const te = Math.max(ts + 1, Math.min(hi, picked));
       segments[index] = { ...segments[index], te };
-      this._draft = {
-        ...this._draft,
-        days: { ...this._draft.days, [day]: this._cascade(segments, index) },
-      };
+      this._draft = { ...this._draft, days: { ...this._draft.days, [day]: segments } };
       this._edited();
       this.requestUpdate();
     }
@@ -2368,14 +2374,23 @@ function _hmTouRegister(litElement) {
 
           <div class="segs">
             ${segments.length ? segments.map((seg, index) => {
-              const prevTe = index > 0 ? Number(segments[index - 1].te) : 0;
               const ts = Number(seg.ts) || 0;
               const te = Number(seg.te) || 0;
-              /* Only times that are still available are offered: a start
-                 cannot fall inside the previous segment, and an end has to be
-                 later than its own start. */
-              const startFrom = Math.min(prevTe, ts);
-              const endFrom = te > ts ? ts + 1 : ts;
+              /* Both pickers stay inside this segment's own window: a start
+                 cannot fall into the previous segment and an end cannot reach
+                 into the next one. The value already held is always kept in
+                 the list, so a plan that overlaps (read back from an older
+                 draft) can still be repaired one row at a time instead of
+                 showing an empty picker. */
+              const win = this._window(segments, index);
+              const startFrom = Math.min(win.lo, ts);
+              const startTo = Math.max(
+                startFrom,
+                Math.min(TS_MAX - 1, win.hi - 1),
+                Math.min(TS_MAX - 1, ts),
+              );
+              const endFrom = Math.min(ts + 1, te);
+              const endTo = Math.min(TS_MAX, Math.max(endFrom, win.hi, te));
               return html`
               <div class="seg-row" style="--mc:${this._modeColor(seg.mode)}">
                 <select class="smode"
@@ -2390,14 +2405,14 @@ function _hmTouRegister(litElement) {
                 <span class="stime">
                   <select title=${this._t("Start", "开始")}
                     @change=${(e) => this._setStart(day, index, Number(e.target.value))}>
-                    ${this._slotOptions(startFrom, TS_MAX - 1).map((s) => html`
+                    ${this._slotOptions(startFrom, startTo).map((s) => html`
                       <option value=${s} ?selected=${s === ts}>${slotToLabel(s)}</option>
                     `)}
                   </select>
                   <span class="dash">→</span>
                   <select title=${this._t("End", "结束")}
                     @change=${(e) => this._setEnd(day, index, Number(e.target.value))}>
-                    ${this._slotOptions(endFrom, TS_MAX).map((s) => html`
+                    ${this._slotOptions(endFrom, endTo).map((s) => html`
                       <option value=${s} ?selected=${s === te}>${slotToLabel(s)}</option>
                     `)}
                   </select>
