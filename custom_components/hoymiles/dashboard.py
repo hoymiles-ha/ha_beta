@@ -735,9 +735,10 @@ def build_dashboard_config(
                                     "square": False,
                                     "cards": [
                                         _gauge(
-                                            _entity_id(
+                                            _real_entity(
                                                 dev_id,
                                                 "battery_discharge_energy_today",
+                                                entity_ids,
                                             ),
                                             "Discharged today",
                                             "今日放电",
@@ -746,9 +747,10 @@ def build_dashboard_config(
                                             show_arc=False,
                                         ),
                                         _gauge(
-                                            _entity_id(
+                                            _real_entity(
                                                 dev_id,
                                                 "battery_charge_energy_today",
+                                                entity_ids,
                                             ),
                                             "Charged today",
                                             "今日充电",
