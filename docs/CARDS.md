@@ -700,13 +700,29 @@ title: 设备控制
 | Fan | off / auto / manual, and the target levels | `<dev_id>/fan/set` (object, partial allowed) |
 | Power limits | output, input, per-phase, feed-in | `number/<dev_id>/output_power/set`, `input_power/set`, `phase_output_power/set`, `<dev_id>/feed_power/set` |
 | Heating | off / power / temperature, and the target packs | `<dev_id>/heat/set` (object, partial allowed) |
-| EMS mode | the mode picker; hosts the TOU editor while the unit is in `tou_plan` | `select/<dev_id>/ems_mode/command` |
+| EMS mode | the mode picker; hosts the TOU editor while the unit is in `tou_plan`. Only drawn when a mode besides `general` is discovered - see below | `select/<dev_id>/ems_mode/command` |
 | Target power | signed setpoint, plus the repeating timer | `number/<dev_id>/power_ctrl/set` |
 | Virtual meter | power and energy setpoints | `number/<dev_id>/meter_ctrl/set` (object) |
 | Fine control | grid power, PV power and the cut-offs | `<dev_id>/fine_ctrl/set` (object) |
 
 The cut-off SOC card keeps charge above discharge by at least 10 %, so the two
 handles stop before they meet.
+
+### The EMS card needs a mode to offer
+
+`ems_mode/config` is a **baseline, not a control**: every unit publishes it,
+including a slave, and on a slave the payload lists `general` and nothing else
+(§7/§9/§11/§13/§15 are 主机/单机). Drawing the card there produced one button that
+was already pressed, under a sentence telling the reader to switch to another
+mode the unit does not have.
+
+So the card is only drawn when the discovered options contain something besides
+`general`. It comes back on its own when that changes — a promoted unit, or a
+firmware that reports the full list — without anything else being reconfigured.
+
+The single exception is a unit that *reports* a system level mode while only
+being able to pick `general`: the card then stays, because its note ("this is a
+system level mode, set on the master") is the explanation for that state.
 
 ### The setpoint timer runs inside Home Assistant
 

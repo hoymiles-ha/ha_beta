@@ -605,12 +605,24 @@ title: 设备控制
 | 风扇 | 关闭 / 自动 / 手动，以及各档目标转速 | `<dev_id>/fan/set`（对象，可只写部分字段） |
 | 功率控制 | 输出、输入、分相、馈网上限 | `number/<dev_id>/output_power/set`、`input_power/set`、`phase_output_power/set`、`<dev_id>/feed_power/set` |
 | 加热控制 | 关闭 / 功率 / 温度，以及目标电池包 | `<dev_id>/heat/set`（对象，可只写部分字段） |
-| EMS 模式 | 模式选择；处于 `tou_plan` 时内嵌 TOU 编辑器 | `select/<dev_id>/ems_mode/command` |
+| EMS 模式 | 模式选择；处于 `tou_plan` 时内嵌 TOU 编辑器。只有当发现 `general` 之外的模式时才绘制，见下 | `select/<dev_id>/ems_mode/command` |
 | 目标功率 | 带符号设定点，以及定时重发 | `number/<dev_id>/power_ctrl/set` |
 | 虚拟电表 | 功率与电量设定值 | `number/<dev_id>/meter_ctrl/set`（对象） |
 | 精准控制 | 电网功率、光伏功率与充放电截止 | `<dev_id>/fine_ctrl/set`（对象） |
 
 截止电量卡的充电截止始终比放电截止高至少 10%，两根滑纽会在相遇之前停住。
+
+### EMS 卡要有可选的模式才显示
+
+`ems_mode/config` 是**基线，不是控制项**：每台设备都会发，从机也发，而从机的那份
+报文里只有 `general` 一个（§7/§9/§11/§13/§15 都是 主机/单机）。在那里画这张卡，等于
+一个已经按下的按钮，配一句让用户「切换到其他模式」而设备根本没有别的模式的说明。
+
+所以只有发现除 `general` 之外的模式时，这张卡才绘制。条件变了它自己会回来——设备被
+提升为主机，或者固件上报了完整列表——不需要另外配置。
+
+唯一的例外：设备**正在上报**某个系统级模式、却只能选 `general`。这时卡片保留，因为
+卡片里的注释（「该模式属于系统级控制，请在主机上设置」）正是对这一状态的解释。
 
 ### 设定点定时重发在 Home Assistant 里跑
 

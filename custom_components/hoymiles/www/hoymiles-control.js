@@ -4902,6 +4902,25 @@ function _hmControlRegister() {
       /* §7-§8: ``select/<dev>/ems_mode`` is 仅MQTTS, so a unit running plain
          MQTT has no mode picker at all. */
       if (!this._capsOk("ems_mode")) return "";
+
+      /* `ems_mode/config` on its own is a **baseline, not a control**: it is what
+         every unit publishes, including a slave, and on a slave it lists
+         `general` and nothing else (§7/§9/§11/§13/§15 are 主机/单机).  Drawing the
+         card there meant one button that is already pressed, under a sentence
+         telling the reader to "switch to another mode" that this unit does not
+         have - a card that says nothing and looks broken.
+
+         So the card needs a second mode to be worth its space.  It appears as
+         soon as the discovery payload offers one, which is what makes a promoted
+         unit (or a firmware that reports the full list) get it back without
+         anything else changing.
+
+         The one exception is a unit that *reports* a system level mode while
+         only being able to pick `general`: the card then stays, because the
+         `masterOnly` note below is the explanation for that very state. */
+      const pickable = this._emsOptions().filter((id) => id !== "general");
+      if (!pickable.length && (!mode || mode === "general")) return "";
+
       const rows = [this._emsRow()];
 
       /* The picker only offers the modes §7 allows for this role, so the three
@@ -4985,9 +5004,9 @@ function _hmControlRegister() {
 
       /* `wide` is decided by what the card actually shows: the picker needs two
          tracks once it carries four or five modes, and a setpoint row or the
-         plan editor needs two whatever the picker holds. Two modes (a slave)
-         fit in one track, so that card is exactly as wide as the cards above
-         it instead of stretching over a track it does not use. */
+         plan editor needs two whatever the picker holds. A narrower picker fits
+         in one track, so that card is exactly as wide as the cards above it
+         instead of stretching over a track it does not use. */
       const wide = mode === "mqtt_ctrl" || mode === "tou_plan"
         || mode === "fine_ctrl" || mode === "meter_ctrl"
         || this._emsOptions().length > 3;
@@ -5758,10 +5777,10 @@ function _hmControlRegister() {
     _emsRow() {
       const current = this._emsMode();
       const supported = this._emsOptions();
-      /* Only the offered modes are listed: a **slave** getting two of the five
-         is the point, not a gap. Greying out the other three kept explaining
-         modes the unit can never enter - and the five-column layout left them
-         looking like dropped buttons. */
+      /* Only the offered modes are listed: a picker that carries one mode fewer
+         than the protocol's five is the point, not a gap. Greying out the rest
+         kept explaining modes the unit can never enter - and the five-column
+         layout left them looking like dropped buttons. */
       const options = EMS_MODES
         .filter((mode) => supported.includes(mode.id))
         .map((mode) => ({
