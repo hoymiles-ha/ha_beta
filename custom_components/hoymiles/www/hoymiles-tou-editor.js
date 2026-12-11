@@ -376,6 +376,31 @@ function _hmTouRegister(litElement) {
       }
     }
 
+    /**
+     * Put every `<select>` back on the value the draft holds.
+     *
+     * The draft is the only truth: it is what gets packed into day plans and
+     * sent. A `<select>` is not - it keeps whatever it was last set to, and the
+     * two ways of steering it from markup are both weaker than they look:
+     * `?selected` is a one-way piece of markup that describes the render that
+     * produced it, and Lit skips a bound property whose value did not change,
+     * so a control can keep a pick the draft has already clamped away.
+     *
+     * Writing `value` after every render is unconditional and resets the whole
+     * selection, so the control always shows the draft no matter what the last
+     * render, the last click or a reused option node left behind. `data-value`
+     * carries the draft's answer, which keeps the markup declarative and this
+     * method a single statement.
+     */
+    updated() {
+      const root = this.renderRoot;
+      if (!root || !root.querySelectorAll) return;
+      for (const select of root.querySelectorAll("select[data-value]")) {
+        const want = select.getAttribute("data-value") || "";
+        if (select.value !== want) select.value = want;
+      }
+    }
+
     static get styles() {
       return css`
         /* iOS-style layout, matching the control card: grouped blocks, inset
@@ -2394,26 +2419,29 @@ function _hmTouRegister(litElement) {
               return html`
               <div class="seg-row" style="--mc:${this._modeColor(seg.mode)}">
                 <select class="smode"
+                  data-value=${String(Number(seg.mode) || 1)}
                   title=${this._t("Mode of this segment", "该时段的模式")}
                   @change=${(e) => this._setSegment(day, index, "mode", Number(e.target.value))}>
                   ${[1, 2, 4].map((m) => html`
-                    <option value=${m} ?selected=${Number(seg.mode) === m}>
+                    <option value=${m}>
                       ${MODE_LABEL[m][hmLang(this._hass, this._config)]}
                     </option>
                   `)}
                 </select>
                 <span class="stime">
-                  <select title=${this._t("Start", "开始")}
+                  <select data-value=${String(ts)}
+                    title=${this._t("Start", "开始")}
                     @change=${(e) => this._setStart(day, index, Number(e.target.value))}>
                     ${this._slotOptions(startFrom, startTo).map((s) => html`
-                      <option value=${s} ?selected=${s === ts}>${slotToLabel(s)}</option>
+                      <option value=${s}>${slotToLabel(s)}</option>
                     `)}
                   </select>
                   <span class="dash">→</span>
-                  <select title=${this._t("End", "结束")}
+                  <select data-value=${String(te)}
+                    title=${this._t("End", "结束")}
                     @change=${(e) => this._setEnd(day, index, Number(e.target.value))}>
                     ${this._slotOptions(endFrom, endTo).map((s) => html`
-                      <option value=${s} ?selected=${s === te}>${slotToLabel(s)}</option>
+                      <option value=${s}>${slotToLabel(s)}</option>
                     `)}
                   </select>
                 </span>
