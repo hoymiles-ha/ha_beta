@@ -139,6 +139,30 @@ Whether the switch actually works depends on the firmware:
 > `pv_num` / `pvs` are not published on PID `0x2806` models, so `PV1..PV4 Power`
 > stay `unknown` there.
 
+### Entity id renames
+
+An `entity_id` is not stable. Home Assistant rewrites it when a device is put into
+an area and the **"update entity ids"** prompt is accepted, prefixing every one of
+them with the area (`sensor.msa_1_pv_power` →
+`sensor.living_room_msa_1_pv_power`), and a user can rename any of them by hand.
+
+The generated dashboard has to follow that:
+
+* `build_dashboard_config` writes the ids the **entity registry** holds
+  (`_registry_entity_ids`), keyed by the suffix of the *real* entity id - the
+  unique id disagrees with it, since `grid_on_power_5m` lives at
+  `..._grid_on_power_5_min` and `pack1_soc` at `..._pack_1_soc`. The derivation
+  from the serial stays the fallback, for the window in which the platforms have
+  not registered their entities yet.
+* `_heal_entity_ids` repairs an **already stored** dashboard on every setup,
+  before the template-upgrade decision, so a dashboard the user has customised is
+  repaired as well. It only rewrites a `sensor.` id that names this device, whose
+  suffix the registry knows, and that no longer holds a state - a card pointed at
+  some other entity keeps its target.
+
+Neither path needs the dashboard to be rebuilt, which is what the problem was:
+the page is written once, and nothing else ever looked at those references again.
+
 ## Availability
 
 Every entity carries an availability check. When `quick/state` has not arrived for

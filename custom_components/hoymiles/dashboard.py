@@ -176,6 +176,104 @@ def _entity_id(dev_id: str, suffix: str) -> str:
     return f"sensor.{slugify(dev_id)}_{suffix}"
 
 
+def _entity_suffix(entity_id: str, slug: str) -> str | None:
+    """Return the part of ``entity_id`` that follows ``<slug>_``, or ``None``.
+
+    The slug is looked for *anywhere* in the object id rather than only at the
+    front, because Home Assistant rewrites the id when a device is put into an
+    area and the "update entity ids" prompt is accepted:
+    ``sensor.msa_1_system_pv_energy_today`` becomes
+    ``sensor.living_room_msa_1_system_pv_energy_today``.  A prefix-only test
+    matched nothing on exactly the devices that needed it most.
+    """
+    if not isinstance(entity_id, str) or "." not in entity_id:
+        return None
+    body = entity_id.split(".", 1)[1]
+    marker = f"{slug}_"
+    index = body.find(marker)
+    if index < 0:
+        return None
+    return body[index + len(marker) :] or None
+
+
+def _registry_entity_ids(hass: HomeAssistant, dev_id: str) -> dict[str, str]:
+    """Every dashboard suffix mapped to the entity id the registry really holds.
+
+    :func:`_entity_id` *derives* the id from the serial, which is right only
+    until Home Assistant renames the entities.  Putting a device into an area and
+    accepting the "update entity ids" prompt prefixes all of them with the area
+    (``sensor.ke_ting_msa_...``), and every later derivation keeps pointing at
+    ids that no longer exist.
+
+    Both kinds of entry this device owns are collected:
+
+    * ``hoymiles_<dev_id>_<key>`` - created by this integration;
+    * ``<dev_id>_<key>`` - created by the firmware's own MQTT discovery (§36
+      ``bat_p``).
+
+    The key is taken from the **real** entity id, after ``<slug>_``, and not
+    from the unique id, because the two do not agree: ``grid_on_power_5m`` lives
+    at ``..._grid_on_power_5_min`` and ``pack1_soc`` at ``..._pack_1_soc``, and
+    it is the entity id a card has to be pointed at.  The unique id's own key is
+    recorded as well, so a caller passing a description key still resolves - it
+    only ever fills a gap, never shadows the id-derived entry.
+
+    ``{}`` when the registry cannot be read, which makes every caller fall back
+    to the derivation instead of writing something invented.
+    """
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - a card is never worth breaking setup for
+        return {}
+    if registry is None:
+        return {}
+
+    slug = slugify(dev_id)
+    prefixes = (f"{DOMAIN}_{dev_id}_", f"{dev_id}_")
+    try:
+        entries = list(registry.entities.values())
+    except Exception:  # noqa: BLE001
+        return {}
+
+    found: dict[str, str] = {}
+    for entry in entries:
+        entity_id = getattr(entry, "entity_id", "") or ""
+        unique_id = getattr(entry, "unique_id", "") or ""
+        # Only ``sensor.`` ids are mapped: that is all the template writes
+        # through :func:`_entity_id`, and rewriting a number/select id here would
+        # silently retarget a control card.
+        if not entity_id.startswith("sensor."):
+            continue
+        marker = next((p for p in prefixes if unique_id.startswith(p)), None)
+        if marker is None:
+            continue
+        suffix = _entity_suffix(entity_id, slug)
+        if suffix:
+            found.setdefault(suffix, entity_id)
+        key = unique_id[len(marker) :]
+        if key:
+            found.setdefault(key, entity_id)
+    return found
+
+
+def _real_entity(
+    dev_id: str, suffix: str, entity_ids: dict[str, str] | None = None
+) -> str:
+    """The id to write for ``suffix``: the registry's when it is known.
+
+    The derivation stays the fallback, for the window in which the platforms
+    have not registered their entities yet (a fresh setup, or a device whose
+    config entry has just been added).
+    """
+    if entity_ids:
+        resolved = entity_ids.get(suffix)
+        if resolved:
+            return resolved
+    return _entity_id(dev_id, suffix)
+
+
 # ---------------------------------------------------------------------------
 # Config builder
 # ---------------------------------------------------------------------------
@@ -319,6 +417,7 @@ def _power_series(
     grid_name_en: str,
     grid_name_zh: str,
     grid_name_de: str | None = None,
+    entity_ids: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """The curves of the **system** power chart (§37 ``sys_*`` / §39).
 
@@ -368,7 +467,7 @@ def _power_series(
     trims the Device and Control pages.
     """
     meter = {
-        "entity": _entity_id(dev_id, "energy_flow_today"),
+        "entity": _real_entity(dev_id, "energy_flow_today", entity_ids),
         "attribute": "has_meter",
     }
     # The device reports the system's PV as three separate numbers: the storage
@@ -377,9 +476,9 @@ def _power_series(
     # "PV power" curve for the installation is their sum, so the card adds the
     # three statistics per bucket (``entities``).
     pv_components = [
-        _entity_id(dev_id, "system_pv_power_5_min"),
-        _entity_id(dev_id, "system_eps_input_power_5_min"),
-        _entity_id(dev_id, "system_pv2_power_5_min"),
+        _real_entity(dev_id, "system_pv_power_5_min", entity_ids),
+        _real_entity(dev_id, "system_eps_input_power_5_min", entity_ids),
+        _real_entity(dev_id, "system_pv2_power_5_min", entity_ids),
     ]
     pv_series: list[dict[str, Any]] = [
         _series(
@@ -402,14 +501,14 @@ def _power_series(
     # actually consumed.  The power-flow card adds only `sys_eps_p`: it draws the
     # smart plug as a node of its own, and adding it there would count it twice.
     load_components = [
-        _entity_id(dev_id, "system_load_power_5_min"),
-        _entity_id(dev_id, "system_smart_plug_power_5_min"),
-        _entity_id(dev_id, "system_eps_power_5_min"),
+        _real_entity(dev_id, "system_load_power_5_min", entity_ids),
+        _real_entity(dev_id, "system_smart_plug_power_5_min", entity_ids),
+        _real_entity(dev_id, "system_eps_power_5_min", entity_ids),
     ]
     return [
         *pv_series,
         _series(
-            _entity_id(dev_id, "system_battery_power_5_min"),
+            _real_entity(dev_id, "system_battery_power_5_min", entity_ids),
             "Battery",
             "电池",
             COLOR_BATTERY,
@@ -417,7 +516,7 @@ def _power_series(
         ),
         {
             **_series(
-                _entity_id(dev_id, "system_grid_power_5_min"),
+                _real_entity(dev_id, "system_grid_power_5_min", entity_ids),
                 "Grid",
                 "电网",
                 COLOR_GRID_PORT,
@@ -519,7 +618,10 @@ def _model_of(hass: HomeAssistant, dev_id: str) -> str | None:
 
 
 def build_dashboard_config(
-    dev_id: str, lang: str = "en", model: str | None = None
+    dev_id: str,
+    lang: str = "en",
+    model: str | None = None,
+    entity_ids: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return the Lovelace config for one device.
 
@@ -541,9 +643,14 @@ def build_dashboard_config(
     hard 0 rather than missing.  ``None`` means "not known yet" and keeps every
     curve - hiding a real branch is worse than drawing a flat line, and the
     dashboard is regenerated once the model has been backfilled.
+
+    ``entity_ids`` maps a template suffix to the id the entity registry really
+    holds (see :func:`_registry_entity_ids`).  It is what keeps the page working
+    after Home Assistant renames the entities, and ``None`` falls back to the
+    derivation for a device whose platforms have not registered yet.
     """
     has_pv = model_has_pv(model)
-    pv_today = _entity_id(dev_id, "system_pv_energy_today")
+    pv_today = _real_entity(dev_id, "system_pv_energy_today", entity_ids)
     slug = slugify(dev_id)
     sync_system = f"{slug}-system"
     sync_device = f"{slug}-device"
@@ -619,7 +726,7 @@ def build_dashboard_config(
                                     # cannot be written as one fraction.  The
                                     # integration computes it and exposes
                                     # `self_rate_pct`; the arc only scales it.
-                                    percent_entity=_entity_id(dev_id, "energy_flow_today"),
+                                    percent_entity=_real_entity(dev_id, "energy_flow_today", entity_ids),
                                     percent_attribute="self_rate_pct",
                                 ),
                                 {
@@ -673,6 +780,7 @@ def build_dashboard_config(
                                 "Grid & load",
                                 "电网与负载",
                                 "Netz & Last",
+                                entity_ids,
                             ),
                             "unit": "W",
                             "height": 330,
@@ -699,7 +807,7 @@ def build_dashboard_config(
                             ),
                             "series": [
                                 _series(
-                                    _entity_id(dev_id, "system_soc_5_min"),
+                                    _real_entity(dev_id, "system_soc_5_min", entity_ids),
                                     "System SOC",
                                     "系统电量",
                                     COLOR_SOC,
@@ -772,7 +880,7 @@ def build_dashboard_config(
                         # really shows.
                         *[
                             _series(
-                                _entity_id(dev_id, f"pack_{idx}_soc"),
+                                _real_entity(dev_id, f"pack_{idx}_soc", entity_ids),
                                 f"Battery {idx}",
                                 f"电池 {idx}",
                                 color,
@@ -798,7 +906,7 @@ def build_dashboard_config(
                     # the recorder keeps values for packs a unit had before it was
                     # re-configured, so a one-pack device kept drawing four stale
                     # curves next to a power-flow card that drew one module.
-                    count_entity=_entity_id(dev_id, "pack_count"),
+                    count_entity=_real_entity(dev_id, "pack_count", entity_ids),
                 ),
                 # A unit with no PV input has no per-port PV chart at all: its
                 # pv*_power entities stay `unknown` for ever, so the card would
@@ -809,7 +917,7 @@ def build_dashboard_config(
                     "各光伏端口功率",
                     [
                         _series(
-                            _entity_id(dev_id, f"pv{idx}_power_5_min"),
+                            _real_entity(dev_id, f"pv{idx}_power_5_min", entity_ids),
                             f"PV{idx}",
                             f"光伏{idx}",
                             color,
@@ -843,28 +951,28 @@ def build_dashboard_config(
                         # 0 W all year, which is a legend entry that lies about
                         # the hardware.
                         *([_series(
-                            _entity_id(dev_id, "pv_power_5_min"),
+                            _real_entity(dev_id, "pv_power_5_min", entity_ids),
                             "PV power",
                             "光伏功率",
                             COLOR_PV,
                             "PV-Leistung",
                         )] if has_pv else []),
                         _series(
-                            _entity_id(dev_id, "battery_power_5_min"),
+                            _real_entity(dev_id, "battery_power_5_min", entity_ids),
                             "Battery",
                             "电池",
                             COLOR_BATTERY,
                             "Batterie",
                         ),
                         _series(
-                            _entity_id(dev_id, "grid_on_power_5_min"),
+                            _real_entity(dev_id, "grid_on_power_5_min", entity_ids),
                             "Grid port",
                             "并网端口",
                             COLOR_GRID_PORT,
                             "Netzanschluss",
                         ),
                         _series(
-                            _entity_id(dev_id, "grid_off_power_5_min"),
+                            _real_entity(dev_id, "grid_off_power_5_min", entity_ids),
                             "Off-grid port",
                             "离网端口",
                             COLOR_OFFGRID,
@@ -1521,6 +1629,180 @@ async def _async_record_template(
         _LOGGER.debug("Unable to save the dashboard template meta", exc_info=True)
 
 
+async def _async_record_repair(
+    hass: HomeAssistant, dev_id: str, config: dict[str, Any]
+) -> None:
+    """Move the recorded fingerprint onto a dashboard that was just repaired.
+
+    Only the hash follows.  The recorded **template version** is left where it
+    was on purpose: this pass repairs entity ids, it does not migrate a layout,
+    and stamping the current version onto a dashboard an older template wrote
+    would skip that migration for good.
+    """
+    try:
+        from homeassistant.helpers.storage import Store  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        return
+
+    entries = await _async_meta(hass)
+    record = entries.get(dev_id) if isinstance(entries.get(dev_id), dict) else None
+    if record is None:
+        return
+    new_hash = _config_hash(config)
+    if record.get("config_hash") == new_hash:
+        return
+    history = _known_hashes(record)
+    if new_hash in history:
+        history.remove(new_hash)
+    history.append(new_hash)
+    entries[dev_id] = {
+        **record,
+        "config_hash": new_hash,
+        "config_hashes": history[-8:],
+    }
+    try:
+        await Store(hass, 1, _META_KEY).async_save({"entries": entries})
+    except Exception:  # noqa: BLE001 - bookkeeping must never break setup
+        _LOGGER.debug("Unable to save the repaired meta", exc_info=True)
+
+
+def _entity_holds_state(hass: HomeAssistant, entity_id: str) -> bool:
+    """True while ``entity_id`` still answers, so a rename shows up as dead.
+
+    ``hass.states`` rather than the registry: a renamed sensor keeps its
+    registry entry and only its state key moves, so the registry alone cannot
+    tell a reference that still works from one that was left behind.  An
+    unreadable state machine answers ``True``, so nothing is ever rewritten on a
+    guess.
+    """
+    try:
+        return hass.states.get(entity_id) is not None
+    except Exception:  # noqa: BLE001 - a card is never worth breaking setup for
+        return True
+
+
+def _heal_entity_ids(
+    config: dict[str, Any], hass: HomeAssistant, dev_id: str
+) -> bool:
+    """Re-point a stored dashboard at the ids the registry really holds.
+
+    :func:`build_dashboard_config` can only write today's ids when it runs, and
+    it runs **once**: ``async_create_device_dashboard`` leaves an existing
+    dashboard alone so the user's edits survive, and the template upgrade
+    compares a hash of what it would generate - which does not move when an
+    entity is renamed.  A rename therefore left every reference pointing at an
+    id that no longer exists: the 今日发电 gauge printed 「—」 and the history
+    chart drew nothing, while the device was reporting perfectly and the
+    recorder held the whole day.
+
+    That rename is not exotic: putting a device into an area and accepting Home
+    Assistant's "update entity ids" prompt prefixes all of its entities with the
+    area, which is what happened to the three units on site named
+    ``<area>_msa_...``.
+
+    Safe to run on every setup and repeatedly:
+
+    * only strings that look like ``sensor.`` ids **of this device** (their
+      object id contains ``<slug>_``) are candidates, so another unit's cards,
+      the ``dev_id`` value and the labels are left alone;
+    * an id that still holds a state is never touched, so a card the user
+      pointed somewhere else - and one that merely resolves - keeps its target;
+    * the replacement comes from the registry, and only for a suffix it knows.
+
+    The walk is generic on purpose: the template carries entity ids under
+    ``entity``, ``percent_entity`` and ``count_entity`` as well as in
+    ``series[].entity``, ``series[].entities[]`` and ``entities[]``, and a card
+    added by a later release must not need this function extended.
+    """
+    mapping = _registry_entity_ids(hass, dev_id)
+    if not mapping:
+        return False
+
+    slug = slugify(dev_id)
+    marker = f"{slug}_"
+
+    def fix(value: Any) -> Any:
+        if not isinstance(value, str) or not value.startswith("sensor."):
+            return value
+        if marker not in value:
+            return value
+        if _entity_holds_state(hass, value):
+            return value
+        suffix = _entity_suffix(value, slug)
+        if not suffix:
+            return value
+        return mapping.get(suffix) or value
+
+    changed = False
+    stack: list[Any] = [config]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str):
+                    fixed = fix(value)
+                    if fixed != value:
+                        node[key] = fixed
+                        changed = True
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                if isinstance(value, str):
+                    fixed = fix(value)
+                    if fixed != value:
+                        node[index] = fixed
+                        changed = True
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+    return changed
+
+
+async def _async_heal_entity_ids(
+    hass: HomeAssistant,
+    dashboard: Any,
+    url_path: str,
+    dev_id: str,
+    config: dict[str, Any],
+) -> bool:
+    """Repair ``config`` in place and write it back, then reload the frontend.
+
+    ``config`` is the dict the caller already read, so it is updated in place
+    and the caller keeps working on the repaired content instead of re-reading
+    the file.
+    """
+    if not _heal_entity_ids(config, hass, dev_id):
+        return False
+
+    saved = True
+    try:
+        await dashboard.async_save(config)
+    except Exception:  # noqa: BLE001 - e.g. a YAML mode dashboard
+        saved = False
+        _LOGGER.warning(
+            "Lovelace rejected the repaired dashboard %s", url_path, exc_info=True
+        )
+
+    if not await _async_write_config(hass, dashboard, url_path, config):
+        saved = False
+    else:
+        try:
+            await dashboard.async_load(force=True)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - the file is the source of truth
+            _LOGGER.debug(
+                "Unable to reload %s after the repair", url_path, exc_info=True
+            )
+
+    if saved:
+        await _async_record_repair(hass, dev_id, config)
+        _LOGGER.info(
+            "Re-pointed dashboard %s at the registered entity ids of %s",
+            url_path,
+            dev_id,
+        )
+    return True
+
+
 def _layout_kinds(config: Any) -> set[str]:
     """Every view path and card type one dashboard contains.
 
@@ -1596,7 +1878,17 @@ async def async_upgrade_dashboard_template(
     if not isinstance(stored, dict) or not stored.get("views"):
         return None  # the empty case is handled by the create path
 
-    expected = build_dashboard_config(dev_id, model=_model_of(hass, dev_id))
+    # Repair before asking any question about the layout.  Home Assistant's
+    # "update entity ids" prompt (shown for a device put into an area) rewrites
+    # every id, and nothing else ever looks at these references again - so a
+    # dashboard the user has made their own has to be repaired here too, which
+    # is why this runs ahead of ``_template_owns_layout``.
+    await _async_heal_entity_ids(hass, dashboard, url_path, dev_id, stored)
+
+    entity_ids = _registry_entity_ids(hass, dev_id)
+    expected = build_dashboard_config(
+        dev_id, model=_model_of(hass, dev_id), entity_ids=entity_ids
+    )
     meta = await _async_meta(hass)
     record = meta.get(dev_id) if isinstance(meta.get(dev_id), dict) else None
 
@@ -1735,7 +2027,11 @@ async def async_create_device_dashboard(
             "Dashboard %s has no config object, writing the file directly", url_path
         )
 
-    config = build_dashboard_config(dev_id, model=_model_of(hass, dev_id))
+    config = build_dashboard_config(
+        dev_id,
+        model=_model_of(hass, dev_id),
+        entity_ids=_registry_entity_ids(hass, dev_id),
+    )
     # A **slave** has no system level readings of its own, so the bundled
     # System view is written out without it.  Doing it here covers every caller
     # (setup, the `create_dashboard` service, the options flow and a template
@@ -1855,7 +2151,9 @@ async def async_set_system_view(
     customised = bool(record and record.get("auto_update") is False)
 
     template_view = build_dashboard_config(
-        dev_id, model=_model_of(hass, dev_id)
+        dev_id,
+        model=_model_of(hass, dev_id),
+        entity_ids=_registry_entity_ids(hass, dev_id),
     )["views"][0]
     index = next(
         (
