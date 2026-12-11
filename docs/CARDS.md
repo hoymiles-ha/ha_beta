@@ -283,9 +283,16 @@ its BATTERY caption. The drawn unit is a clean rectangle: no side panel, no
 feet.
 
   - SOLAR and BATTERY show **this unit's own** `pv_power` / `bat_power` (the
-    panel depicts the device itself); the corner callouts keep the system level
-    readings. The values are shown as they are — no zero padding — and clamp at
-    four digits (9999 W).
+    panel depicts the device itself), and so does every corner callout: PV and
+    the battery reading fall back to `system_pv_power` / `system_battery_power`
+    only when the device level field is missing (`unknown`).
+    `sys_pv_p` is the firmware's `HmGetPvTotal()` — the DC inputs of **every
+    unit in the group** — so printing it here contradicted the rest of the
+    drawing, which is all device level: on a three-unit site it read 298 W
+    (98.0 + 95.9 + 104.2) beside an 820 W on-grid port measured on this unit
+    alone. The group total belongs on the System page, where
+    `custom:hoymiles-power-flow` draws it. The values are shown as they are —
+    no zero padding — and clamp at four digits (9999 W).
   - **The chevrons are the charge / discharge indicator**: charging draws the
     left one, discharging the right one, both in white, and an idle battery
     draws neither. Charging is negative battery power, matching the firmware.

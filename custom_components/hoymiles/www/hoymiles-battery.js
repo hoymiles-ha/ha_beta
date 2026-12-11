@@ -2131,15 +2131,25 @@ function _hmBatteryRegister() {
          entity exist" instead froze a charging slave at 0.0 W, because the
          entity does exist there and simply never gets a value.
 
-         **The battery reading is device level first, though.**  This drawing
-         depicts *this unit*, and the corner callout prints `bat_sts` - also this
-         unit's own state - right next to the number.  Taking the system total
-         there made a master that was merely standing by read "365 W ·
-         battery standby": the 365 W was its slave charging, while the caption
-         came from the master's own `bat_sts`.  `sys_bat_p` is only the safety
-         net, for a firmware that does not publish the device level field. */
+         **Both readings are device level first, though.**  This drawing depicts
+         *this unit*: its own pack stack, its own ports, its own status caption.
+         A system level number in a corner of it can only contradict the rest of
+         the panel, and it did:
+
+         * `battery` - the corner callout prints `bat_sts` - also this unit's own
+           state - right next to the number, so a master that was merely standing
+           by read "365 W · battery standby" whenever a slave charged.
+         * `pv` - `sys_pv_p` (sensor.py `q("sys_pv_p")`) is the firmware's
+           `HmGetPvTotal()`, the DC inputs of **every unit in the group**.  On a
+           three-unit site it read 298 W (98.0 + 95.9 + 104.2) beside a 820 W
+           on-grid port and 722 W of battery discharge - all device level, all
+           from this one unit - so the picture added up to nothing.
+
+         `system_*` is only the safety net, for a firmware that does not publish
+         the device level field.  The System page is where the group total
+         belongs, and `hoymiles-power-flow` keeps reading `sys_*` throughout. */
       let battery = this._firstRead(["bat_power", "system_battery_power"], 0);
-      let pv = this._firstRead(["system_pv_power", "pv_power"], 0);
+      let pv = this._firstRead(["pv_power", "system_pv_power"], 0);
 
       const gridOn = this._read("grid_on_power", 0);
       const gridOff = this._read("grid_off_power", 0);
@@ -2353,8 +2363,10 @@ function _hmBatteryRegister() {
     /* --------------------------- the diagram --------------------------- */
 
     _svg(d) {
-      // The head shows this unit's own readings, the corner callouts the system
-      // level ones - the panel draws the device itself, not the whole system.
+      // Both the head and the corner callouts show *this unit's* readings - the
+      // panel draws the device itself, not the whole system.  See the note on
+      // `pv` / `battery` in `render()`: a system level `sys_pv_p` here read 298 W
+      // (three units summed) beside an 820 W on-grid port from this unit alone.
       //
       // `_hasPv()` is false on an AC coupled model: the unit has no PV input, so
       // its sun corner, its PV readout and its PV connector are all left out
