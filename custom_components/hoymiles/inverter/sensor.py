@@ -51,6 +51,7 @@ from .const import (
     CAP_SYSTEM_STATE,
     CAP_TOU,
     DOMAIN,
+    EMS_MODE_ACK_STATUS,
     MANUFACTURER,
     PV_COUNT_MAX,
     ROLE_ALIASES,
@@ -59,6 +60,7 @@ from .const import (
     ROLES,
     SRC_ALARM,
     SRC_DEVICE,
+    SRC_EMS_MODE_ACK,
     SRC_EVENT,
     SRC_KEEPALIVE,
     SRC_QUICK,
@@ -490,6 +492,22 @@ def _keepalive_value(data: dict[str, Any]) -> str:
 def _keepalive_attrs(data: dict[str, Any]) -> dict[str, Any]:
     """Expose the full keep-alive payload, which is what the card reads."""
     return _payload(data, SRC_KEEPALIVE)
+
+
+def _ems_ack_attrs(data: dict[str, Any]) -> dict[str, Any]:
+    """Expose the EMS mode ack payload, including its freshness markers.
+
+    ``seq`` / ``received_at`` are added by the coordinator: two identical answers
+    (``status: 0`` on every successful command) would otherwise produce the same
+    sensor state and attributes, leaving the control card unable to tell a fresh
+    answer from the previous one.
+    """
+    payload = _payload(data, SRC_EMS_MODE_ACK)
+    attrs: dict[str, Any] = {}
+    for field in ("status", "err_msg", "seq", "received_at"):
+        if payload.get(field) is not None:
+            attrs[field] = payload[field]
+    return attrs
 
 
 def _tou_attrs(source: str) -> Callable[[dict], dict[str, Any]]:
@@ -1055,6 +1073,21 @@ SENSOR_DESCRIPTIONS: tuple[HoymilesSensorDescription, ...] = (
     # extractor has to look at both.  Not gated: every model reports a mode.
     HoymilesSensorDescription(
         key="ems_mode_running", name="EMS Mode (Device)", value_fn=_ems_mode_value
+    ),
+    # Answer to an ``ems_mode/command`` (protocol §3): published on demand, not
+    # retained, so the entity stays ``unknown`` until the first command.  Never
+    # gated on a capability: the ack is the very thing the control card waits
+    # for, and hiding it would make a refused mode look like it was accepted.
+    # The device availability watchdog is skipped so the popup can still explain
+    # an answer that arrived just as the unit went silent.
+    HoymilesSensorDescription(
+        key="ems_mode_ack",
+        name="EMS Mode Ack",
+        icon="mdi:check-decagram-outline",
+        value_fn=_ack(SRC_EMS_MODE_ACK, EMS_MODE_ACK_STATUS),
+        attrs_fn=_ems_ack_attrs,
+        ignores_device_availability=True,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     # ---------------- event/state : role in the installation (protocol §32) ----
     # Deliberately NOT capability gated: the firmware's ``supported_topics`` claim

@@ -21,7 +21,6 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 
 from .const import (
-    CAP_POWER_CTRL,
     CONF_REGION,
     DOMAIN,
     POWER_CTRL_KEEPALIVE_DEFAULT_S,
@@ -170,16 +169,8 @@ def _inverter_entries(hass: HomeAssistant) -> list[tuple[str, Any]]:
 def _require_capability(hass: HomeAssistant, dev_id: str, capability: str) -> None:
     """Refuse a command the device has never shown any sign of supporting.
 
-    Publishing to a topic the firmware does not subscribe to is indistinguishable
-    from success: the broker accepts it, nothing happens, and the caller has no
-    way to tell.  That is the other half of the reported problem - a device that
-    connects over MQTTS publishes a strictly smaller topic set, so the page must
-    not offer controls for those topics *and* the services must not silently
-    accept them.
-
-    Only a *known* capability set is enforced.  A device that has not been heard
-    from at all yet keeps the benefit of the doubt, otherwise a command issued
-    right after a Home Assistant restart would fail for no reason.
+    Unused since the power-control keep-alive stopped gating on it; kept for the
+    remaining services that still want the check.
     """
     coordinator = _find_coordinator(hass, dev_id)
     if coordinator is None or not coordinator.capabilities_known:
@@ -214,7 +205,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def _handle_start_power_ctrl_keepalive(call: ServiceCall) -> None:
         dev_id = _resolve_dev_id(hass, dict(call.data))
-        _require_capability(hass, dev_id, CAP_POWER_CTRL)
+        # No ``_require_capability(..., CAP_POWER_CTRL)`` here.  The capability set
+        # only ever learns ``power_ctrl`` from a discovery config the firmware
+        # published **live** on this connection, and those configs are withdrawn
+        # by ``discovery_override._async_reset_control_page`` at every
+        # ``attributes`` marker - measured on MI-1650A028FC0A, whose burst after a
+        # reconnect re-declared none of them, so the gate answered
+        # "does not publish the 'power_ctrl' topic ... Known topics: device_state,
+        # event_state, quick_state" and refusing the only way to arm the lease
+        # left 定时下发 dead with no UI path to it.  The keep-alive is itself the
+        # publisher on ``homeassistant/number/<dev>/power_ctrl/set``, so a
+        # missing discovery config says nothing about whether the topic works.
         entry_data = _find_entry_data(hass, dev_id)
         if entry_data is None:
             raise HomeAssistantError(f"Device {dev_id} is not loaded")

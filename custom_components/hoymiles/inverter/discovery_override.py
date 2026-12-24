@@ -28,11 +28,12 @@ Patches
       ``ON`` wakes the device, ``OFF`` puts it to sleep, and there is no
       readable power state to report.
 ``select/<dev_id>/ems_mode``
-    * add ``state_topic`` pointing at an integration owned topic.  The firmware
-      select has no state topic at all, so it read ``unknown`` after every Home
-      Assistant restart.  ``coordinator.py`` keeps that topic in sync with the
-      last commanded value and with the mode the device reports in
-      ``system/state``.
+    * untouched.  The firmware declares ``state_topic`` on its own event topic
+      together with a ``value_template``, so the select is fed by the device and
+      needs no patch.  An earlier build rewrote that ``state_topic`` to an
+      integration owned topic and echoed every command onto it; the echo showed
+      a mode the hardware had not accepted, so it - and the topic it lived on -
+      was removed.
 ``sensor/<dev_id>/soc``, ``sensor/<dev_id>/bat_p``
     * add ``state_class: measurement`` so Home Assistant records long term
       statistics for them.
@@ -56,6 +57,17 @@ Stale configs
       the TOU plan through ``sensor/<dev_id>/tou_day_plan/set`` instead, so
       nothing is lost by removing them.
 
+The Control page follows ``attributes``
+    * a live (non retained) ``attributes`` payload is the firmware saying "this
+      is a new connection".  Every Control object - ``switch``, ``select``,
+      ``number`` and the three 「维护」 ``button`` objects - is withdrawn right
+      then, so the page is empty before the burst that follows.  An entity only
+      comes back if the device publishes its config **after** that marker, which
+      is what makes an MQTT -> MQTTS switch show the object set of the link
+      actually in use.  Nothing is deleted "on sight" any more: an object is
+      only ever withdrawn by this marker or by the prune, and never merely
+      because it was published before ``attributes``.
+
 All patched payloads
     * get ``availability_topic`` + ``payload_available`` /
       ``payload_not_available``.  ``coordinator.py`` keeps that topic in sync
@@ -69,9 +81,10 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Final
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
 from . import mqtt_util
 from .const import (
@@ -86,11 +99,11 @@ from .const import (
     DISCOVERY_PREFIX,
     FIRMWARE_DISCOVERY_TOPICS,
     LEGACY_DISCOVERY_OBJECTS,
+    NODE_PREFIXES,
     PAYLOAD_AVAILABLE,
     PAYLOAD_NOT_AVAILABLE,
     T_AVAILABILITY,
     T_ATTRIBUTES,
-    T_EMS_MODE_STATE,
     T_SWITCH_SET,
 )
 
@@ -108,7 +121,7 @@ _LOGGER = logging.getLogger(__name__)
 # The keep-set this delay protects is measured from a full round trip later than
 # it used to be, and a hand-over (the device reconnecting) already restarts the
 # pass, so waiting longer only costs latency on the very first agreement.
-PRUNE_DELAY_SECONDS: float = 60.0
+PRUNE_DELAY_SECONDS: float = 20.0
 
 # How long the echo of our own discovery publish is expected to come back.  The
 # broker delivers it within milliseconds, but the publish is fire-and-forget, so
@@ -125,6 +138,56 @@ OWN_PUBLISH_GRACE_SECONDS: float = 10.0
 # statistics, while keeping a dead one for a minute costs nothing, so the
 # asymmetry says to wait.  ``2`` tolerates one short round.
 PRUNE_CONFIRMATIONS: int = 2
+
+# How long the clear pass waits for the device to re-declare an object it just
+# withdrew, before putting the object back itself.
+#
+# The page clear at a live ``attributes`` marker is only honest because the
+# firmware is expected to re-declare its whole set afterwards.  Measured on four
+# units, it does **not** — with the online notice withheld, a reconnected unit
+# publishes nothing at all after its ``event/state`` - and every Control object
+# (``switch``, ``power_ctrl``, ``output_power``, ``ems_mode``, the three buttons)
+# was left empty on the broker permanently: the Control page lost 功率控制 /
+# 定时下发 / EMS 模式 until the next Home Assistant restart, and the capability
+# set shrank to ``device_state, event_state, quick_state`` because
+# ``_report_object`` only ever grants on a live config.
+#
+# So the clear becomes a clear **and** a restore: whatever the device has not
+# re-declared by the end of the grace window is put back from the payload it
+# published on the previous connection (or from the payload the clear itself
+# withdrew, when that is all there is).  A device that does re-declare loses
+# nothing - its own payload arrives inside the window and the restore is a
+# no-op.  ``RESET_RESTORE_GRACE_SECONDS`` is generous on purpose: the firmware's
+# burst was measured at ~1.5 s, and a restore that lands before a slow burst
+# only costs one redundant retained publish of an identical payload.
+RESET_RESTORE_GRACE_SECONDS: float = 5.0
+
+# A live ``attributes`` means one thing: **a new connection, and the Control page
+# currently offers what the previous one declared**.  The answer is an immediate
+# one, not a delayed comparison.  The page is emptied the moment the marker
+# arrives and refilled only by the objects the device publishes afterwards, which
+# is exactly the sequence the firmware produces on the wire and the only one that
+# survives an MQTT/MQTTS hand-over - the two links genuinely carry different
+# object sets, so anything kept from the old link would be a lie.
+#
+# The clear is one empty retained payload per object: that is the documented way
+# to delete a discovery config, and Home Assistant's MQTT integration removes the
+# entity together with it.  The device's next publish of the same config creates
+# a fresh entity, so nothing here has to call ``async_remove`` or know about the
+# registry.
+#
+# Waiting for a window before acting was tried and rejected: it shows stale rows
+# for the length of the window, and it still loses the race it was meant to win -
+# a config that arrives *while* the clear is in flight is created and then deleted
+# again.  ``_reset_payloads`` repairs that one unavoidable race by replaying the
+# device's own payload after the clear, which is why no window is needed.
+
+# The 「维护」 ``button`` objects, by their discovery object name.  Shared by the
+# delete decision (``_maintenance_suffix``) and the keep decision
+# (``_maintenance_objects``), so the two can never drift apart.
+MAINTENANCE_OBJECTS: Final = frozenset(
+    {"reboot", "factory_reset", "reset_ble_pin_code"}
+)
 
 # A ``number`` command template that turns the slider value into the JSON object
 # the firmware parses in ``HmMqttApplyPhaseOutputPowerPayload``.
@@ -151,29 +214,6 @@ def _patch_switch(dev_id: str, payload: dict[str, Any]) -> bool:
         changed = True
 
     return changed
-
-
-def _patch_ems_mode(dev_id: str, payload: dict[str, Any]) -> bool:
-    """Point the EMS mode select at a topic that is actually published (P1-1).
-
-    The firmware's retained discovery ships
-    ``state_topic: hoymiles/<SN>/ems_mode/state`` but never publishes on it, so
-    the select renders as ``unknown`` forever - the presence of a ``state_topic``
-    is therefore *not* a reason to skip the patch.  Only the integration's own
-    topic carries the mode, so the topic is rewritten unless it already is ours,
-    which keeps the patch idempotent.
-    """
-    if payload.get("value_template"):
-        # A template means the firmware extracts the mode from a payload it
-        # really does send; leave that alone.
-        return False
-
-    wanted = T_EMS_MODE_STATE.format(dev_id=dev_id)
-    if payload.get("state_topic") == wanted:
-        return False
-
-    payload["state_topic"] = wanted
-    return True
 
 
 def _patch_measurement(dev_id: str, payload: dict[str, Any]) -> bool:
@@ -245,7 +285,6 @@ def _managed_patches(dev_id: str) -> dict[str, PatchFn]:
     """Discovery object paths (``<component>/<node>/<object>``) we manage."""
     return {
         f"switch/{dev_id}": _patch_switch,
-        f"select/{dev_id}/ems_mode": _patch_ems_mode,
         f"sensor/{dev_id}/soc": _patch_measurement,
         f"sensor/{dev_id}/bat_p": _patch_measurement,
         f"number/{dev_id}/phase_output_power": _patch_phase_output,
@@ -258,29 +297,32 @@ def _managed_patches(dev_id: str) -> dict[str, PatchFn]:
 def _removed_objects(dev_id: str) -> frozenset[str]:
     """Discovery object paths that must be deleted rather than published.
 
-    Two very different reasons end up in this set.
+    Only the retired :data:`LEGACY_DISCOVERY_OBJECTS` are here - the
+    ``text/<dev_id>/tou_*`` objects: nothing publishes them any more, and the
+    retained copies the broker keeps are what resurrected a dead feature on
+    every restart.  They are deleted on sight because no firmware build offers
+    them and none ever will again.
 
-    ``LEGACY_DISCOVERY_OBJECTS`` are the retired ``text/<dev_id>/tou_*``
-    objects: nothing publishes them any more, and the retained copies the broker
-    keeps are what resurrected a dead feature on every restart.
+    Nothing else is in this set.  ``switch/<dev_id>`` (设备开关) used to be,
+    because it was believed to be published only before ``attributes`` and never
+    again - a belief that turned out to be wrong: it was read off a captured
+    retained replay, where the broker hands out the old switch configs before the
+    live ``attributes``, and the live firmware log shows the opposite order
+    (``attributes`` first, ``switch/config`` ~0.1 s later).  Deleting it on sight
+    was removed: the object is a working control the firmware really announces
+    on every connection, and whether it belongs on the Control page is now
+    decided by one single rule for every object alike - was it published after
+    the live ``attributes`` marker?  This one is, so the row is on the page.
 
-    ``switch/<dev_id>`` is here because it is the one object the integration
-    does **not** want even though the firmware keeps offering it.  Removing it
-    by pruning instead of deleting was tried and does not work: the firmware
-    publishes this config *before* ``attributes`` on every connection, so the
-    keep-set reset at that marker drops it, the prune deletes it - and the next
-    reconnect publishes it again, leaving 设备开关 on the dashboard for a minute
-    after every link-up.  Answering every publish of the topic with an empty
-    retained payload instead makes the removal immediate and stable, and it also
-    survives a restart because the replayed retained copy is deleted on sight.
-
-    The consequence is deliberate: nothing calls ``switch/<dev_id>/set`` any
-    more, so 开机/关机 through this entity is gone.
+    The three 「维护」 objects - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - are
+    deliberately **not** here either.  They live in :func:`_maintenance_objects`
+    and follow the same marker-driven rule: a unit that announces them on the
+    *current* connection keeps them, and one that never does loses them.  The
+    same serial announces **no** button object over plain MQTT and **all three**
+    over MQTTS, so 「delete on sight」 hid three working controls on every unit
+    that links over TLS.
     """
-    return frozenset(
-        {obj.format(dev_id=dev_id) for obj in LEGACY_DISCOVERY_OBJECTS}
-        | {f"switch/{dev_id}"}
-    )
+    return frozenset({obj.format(dev_id=dev_id) for obj in LEGACY_DISCOVERY_OBJECTS})
 
 
 def _object_path(topic: str) -> str | None:
@@ -328,17 +370,104 @@ def _capability_objects(dev_id: str) -> tuple[tuple[str, str], ...]:
     )
 
 
+def _maintenance_objects(dev_id: str) -> frozenset[str]:
+    """The ``button`` discovery objects of the 「维护」 group.
+
+    「维护」rows - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - cannot come from this
+    integration: it has no ``button`` platform at all (``const.PLATFORMS``), so
+    the only source is Home Assistant's own MQTT integration mirroring the
+    firmware's ``button/<dev>/<object>/config`` discovery object.
+
+    Those objects are handled by a **conditional** rule, not by
+    :func:`_removed_objects`:
+
+    * announced **live on this connection** - the unit really implements the
+      action, so the object is kept and the row is offered.  Measured: the same
+      serial (``4161A0209FF6``) declares *no* button object when it links over
+      plain MQTT and *all three* when it links over MQTTS.  Treating the plain
+      link as the only truth used to hide three working controls.
+    * **not** announced by the connection that just announced itself - the live
+      ``attributes`` marker empties the whole Control page, these three included
+      (:meth:`_async_reset_control_page`), and only a config the device publishes
+      afterwards brings a row back.  That is what keeps an MQTT/MQTTS switch
+      honest: the two links carry different object sets.
+    * the **registry row** of an object that never comes back is dropped by
+      :meth:`_purge_orphan_entities`, which the prune calls with the live
+      evidence in hand.
+
+    The retained flag alone is **not** the signal - the broker replays retained
+    configs to every new subscriber, so a unit that published the objects live
+    before Home Assistant subscribed looks identical to a zombie.  The set below
+    is the shape table the prune and the purge share.
+    """
+    return frozenset(
+        {
+            f"button/{dev_id}/reboot",
+            f"button/{dev_id}/factory_reset",
+            f"button/{dev_id}/reset_ble_pin_code",
+        }
+    )
+
+
+def _maintenance_suffix(path: str) -> str | None:
+    """The maintenance object name a discovery path addresses, if any.
+
+    Parsed from the path shape instead of a per-device set, so a ghost node's
+    copy is recognised with the same call: ``button/<any node>/<object>`` ->
+    ``<object>``.  Only the three known names are returned; anything else is
+    ``None`` and therefore not a maintenance object.
+    """
+    parts = path.split("/")
+    if len(parts) != 3 or parts[0] != "button":
+        return None
+    return parts[2] if parts[2] in MAINTENANCE_OBJECTS else None
+
+
+def _conditional_unique_suffixes() -> tuple[str, ...]:
+    """``unique_id`` suffixes purged only when the live burst left them out.
+
+    These are the rows of the three 「维护」 buttons plus the older
+    ``reset_ble_pin`` spelling.  They are dropped only after a prune pass has
+    live evidence for the connection *and* the matching
+    ``homeassistant/button/<node>/<object>/config`` is absent from the keep-set,
+    because a row whose config **was** announced live is a working control the
+    Control page is expected to offer.
+
+    ``reset_ble_pin`` has no matching object in :data:`MAINTENANCE_OBJECTS`; it
+    is only a row prefix some firmware builds left behind, and it is checked
+    against ``homeassistant/button/<node>/reset_ble_pin/config`` like any other.
+
+    There is no unconditional counterpart any more.  ``<node>_config`` (设备开关)
+    used to be purged on sight with no evidence at all, which is the same
+    delete-on-sight policy the discovery object itself had; both are gone.  The
+    switch row is now handled like every other Control row: the live
+    ``attributes`` marker withdraws the config, Home Assistant removes the entity
+    and its registry row with it, and the device re-declares what it still has.
+    """
+    return tuple(sorted(MAINTENANCE_OBJECTS)) + ("reset_ble_pin",)
+
+
 def _legacy_node_ids(dev_id: str) -> tuple[str, ...]:
     """Other node ids the same physical unit published discovery under.
 
-    ``RMI-<SN>`` is the current scheme; some firmware builds registered the very
-    same unit as ``MI-<SN>``, and those retained configs recreate a second set
-    of entities on every Home Assistant start.  Only ids that keep the serial
-    intact are considered, so this can never reach another device.
+    ``dev_id`` is ``<prefix>-<SN>`` and the prefix is a **client** setting
+    (``const.py``: "the prefix is a user setting"), so the same hardware can be
+    registered under another family prefix and then keeps *two* complete sets of
+    retained configs on the broker, each rebuilt on every Home Assistant start.
+
+    Measured on a real unit: ``MSA-4162A0211FDE`` (micro inverter) also had a
+    full ``RMI-4162A0211FDE`` set - ``switch``, ``attributes``, ``event/state``
+    and all three ``button`` objects.  The earlier implementation only knew
+    ``RMI-`` -> ``MI-`` and therefore missed it.  Every variant is derived from
+    the **serial body**, which is identical across them, so this can never reach
+    another device.
     """
-    if dev_id.startswith("RMI-") and len(dev_id) > 4:
-        return (f"MI-{dev_id[4:]}",)
-    return ()
+    head, separator, body = dev_id.partition("-")
+    if not separator or not body:
+        return ()
+    return tuple(
+        f"{prefix}-{body}" for prefix in NODE_PREFIXES if prefix != head
+    )
 
 
 class FirmwareDiscoveryPatcher:
@@ -359,6 +488,11 @@ class FirmwareDiscoveryPatcher:
         self.dev_id = dev_id
         self._patches = _managed_patches(dev_id)
         self._removed = _removed_objects(dev_id)
+        # Every node id this unit may hold retained configs under: the current
+        # one plus the prefix variants derived from the same serial body.  Used
+        # both for the subscriptions below and for ``_is_removed``, so a ghost
+        # node's objects are recognised without another lookup table.
+        self._node_ids = (dev_id, *_legacy_node_ids(dev_id))
         self._unsubs: list[Callable[[], None]] = []
         # Discovery objects seen for this device.  Some capabilities have no
         # ``supported_topics`` entry at all (the multi phase output limit is one),
@@ -399,6 +533,20 @@ class FirmwareDiscoveryPatcher:
         # parked in ``asyncio.sleep`` is what Home Assistant reports as "was
         # still running after final writes shutdown stage".
         self._prune_task: asyncio.Task[None] | None = None
+        # The clear-and-refill pass announced by a live ``attributes``: the pass
+        # itself, the topics it empties, whether it is still running, and the
+        # live payloads that arrived while it was running.  See
+        # ``_on_attributes_message`` and ``_async_reset_control_page``.
+        self._reset_task: asyncio.Task[None] | None = None
+        self._resetting: bool = False
+        self._reset_topics: frozenset[str] = frozenset()
+        self._reset_payloads: dict[str, str] = {}
+        # The last payload each Control object was known to carry, keyed by
+        # topic.  Filled from every config the device publishes (live or
+        # replayed) and from what we patched ourselves, and used to put an
+        # object back when the clear pass withdrew it and the device did not
+        # re-declare it - see ``_async_reset_control_page``.
+        self._known_payloads: dict[str, str] = {}
 
     @callback
     def async_cancel_prune(self) -> None:
@@ -412,6 +560,23 @@ class FirmwareDiscoveryPatcher:
             self._prune_task.cancel()
             self._prune_task = None
         self._prune_pending = False
+        self._cancel_reset()
+
+    @callback
+    def _cancel_reset(self) -> None:
+        """Cancel a pending clear pass; safe to call at any time.
+
+        The recorded payloads are dropped with it: a cancelling connection is
+        either a newer ``attributes`` (whose own devices will re-declare
+        everything they still have) or a shutdown, so replaying the old link's
+        objects would put rows back that nobody asked for.
+        """
+        if self._reset_task is not None:
+            self._reset_task.cancel()
+            self._reset_task = None
+        self._resetting = False
+        self._reset_topics = frozenset()
+        self._reset_payloads.clear()
 
     async def async_setup(self) -> None:
         """Subscribe to the discovery topics of this device.
@@ -425,10 +590,10 @@ class FirmwareDiscoveryPatcher:
             return
 
         # Subscribe for every node id this unit has used: the current serial plus
-        # the retired ``MI-<SN>`` scheme some builds registered it under.  Without
-        # the retired ids those retained configs are invisible here, so their
-        # entities would be recreated on every start and never cleaned up.
-        node_ids = (self.dev_id, *_legacy_node_ids(self.dev_id))
+        # the prefix variants derived from the same serial body.  Without the
+        # ghost ids those retained configs are invisible here, so their entities
+        # would be recreated on every start and never cleaned up.
+        node_ids = self._node_ids
         topics: list[str] = []
         for node in node_ids:
             for pattern in FIRMWARE_DISCOVERY_TOPICS:
@@ -458,6 +623,70 @@ class FirmwareDiscoveryPatcher:
         )
         self._unsubs.append(unsub)
 
+        # Nothing is dropped from the registry here any more.  The unconditional
+        # pass that used to run at setup existed for one row only - 设备开关, the
+        # object that was deleted on sight - and it had to run with no evidence
+        # at all because a switch config could be gone from the broker and then
+        # never be delivered again.  With delete-on-sight removed there is no
+        # unconditional class left, and the conditional one (the three 「维护」
+        # buttons) must never be decided at setup time: nothing has been
+        # published yet, so the keep-set is empty and every decision would be
+        # wrong.  ``_async_prune`` calls :meth:`_purge_orphan_entities` with the
+        # live evidence in hand instead.
+
+    @callback
+    def _purge_orphan_entities(self, live: set[str] | None = None) -> None:
+        """Drop registry rows for the objects this connection did not announce.
+
+        The MQTT integration normally removes a row itself when the discovery
+        config is withdrawn, which is what the marker-driven clear in
+        :meth:`_async_reset_control_page` drives.  This is the fallback for rows
+        that outlive their config: without it a row survives a restart and the
+        Control page keeps rendering a control the device no longer offers.
+
+        Only rows the **MQTT** integration created are touched, and only for
+        ``button``, matched by ``unique_id``.  This family has no ``button``
+        platform of its own, so nothing this integration created can ever match.
+
+        Every row is **conditional** on live evidence.  A row whose
+        ``homeassistant/button/<node>/<object>/config`` is in ``live`` belongs to
+        a unit that really announced the action on this connection, and the
+        Control card is expected to offer it, so the row is kept.  With no
+        evidence (``live`` empty, i.e. the device is offline or the burst has not
+        arrived) nothing is decided at all - absence of a live publish proves
+        nothing.
+
+        ``switch`` rows are **not** handled here any more.  The old version
+        purged ``<node>_config`` unconditionally, which was the registry side of
+        the delete-on-sight policy for 设备开关; that policy is gone.  The live
+        ``attributes`` marker withdraws the switch config, and Home Assistant's
+        own MQTT integration removes the entity and its registry row along with
+        it, so a switch row can never be left behind by this module's decision -
+        only by Home Assistant's, which is the authority on whether the object
+        exists.
+        """
+        if not live:
+            return
+        registry = er.async_get(self.hass)
+        conditional: set[str] = set()
+        for node in self._node_ids:
+            for suffix in _conditional_unique_suffixes():
+                if f"{DISCOVERY_PREFIX}/button/{node}/{suffix}/config" in live:
+                    continue
+                conditional.add(f"{node}_{suffix}")
+        dropped = 0
+        for entry in list(registry.entities.values()):
+            if entry.platform != "mqtt" or entry.domain != "button":
+                continue
+            if entry.unique_id not in conditional:
+                continue
+            registry.async_remove(entry.entity_id)
+            dropped += 1
+        if dropped:
+            _LOGGER.warning(
+                "Removed %d orphaned MQTT entities for %s", dropped, self.dev_id
+            )
+
     @callback
     def _on_attributes_message(self, msg: Any) -> None:
         """Forget which objects were already reported, for the new connection.
@@ -476,17 +705,26 @@ class FirmwareDiscoveryPatcher:
         from "objects seen at any point in this process" into "objects this
         connection re-declared **after** announcing itself".  Anything the
         device published *before* ``attributes`` is therefore treated exactly
-        like a leftover from an earlier connection, which is what the ordering
-        on the wire says it is: measured on four units, ``switch/<dev>/config``
-        arrives ~0.2 s **before** ``attributes`` and is never re-published
-        afterwards, while ``number`` / ``select`` / ``button`` all are, within
-        ~1.5 s of it.
+        like a leftover from an earlier connection.
+
+        That is the whole rule now, applied uniformly to every object: **the
+        Control page is whatever the device publishes after this marker**.  The
+        firmware follows the marker with its whole set - ``switch/<dev>/config``
+        ~0.1 s later, then ``number`` / ``select`` / ``button`` within ~1.5 s -
+        so every object of the current link, 设备开关 included, comes back on its
+        own.  Nothing is ever deleted because of *when* it was published; the
+        object only has to be published again, after the marker, to appear.
 
         This is only safe because our **own** patched-payload echoes are now put
         back into ``_live_topics`` (see ``_on_discovery_message``).  They used to
         be dropped there, which is why clearing the set here once shrank the
         keep-set to the unpatched objects and deleted ``switch``, ``ems_mode``,
         ``power_ctrl`` and ``output_power`` - measured as 7 objects down to 2.
+
+        Clearing the sets is not enough to make the page follow the device,
+        though: the rows the previous connection justified have to go as well.
+        :meth:`_async_reset_control_page` empties them immediately, which is the
+        behaviour this marker exists for.
         """
         if getattr(msg, "retain", True) is not False:
             return
@@ -497,12 +735,276 @@ class FirmwareDiscoveryPatcher:
             msg.topic,
         )
 
+        # Everything that happens next is installed **synchronously**, before the
+        # task gets a chance to yield: a config the device publishes while the
+        # clear is in flight must be recorded (``_reset_payloads``) instead of
+        # being deleted by a clear that has no way to bring it back.
+        self._cancel_reset()
+        targets = frozenset(
+            f"{DISCOVERY_PREFIX}/{path}/config"
+            for path, _capability in _capability_objects(self.dev_id)
+            if path not in self._removed
+        )
+        self._reset_topics = targets
+        self._reset_payloads = {}
+        self._resetting = True
+        self._reset_task = self.hass.async_create_task(
+            self._async_reset_control_page(targets),
+            f"{DISCOVERY_PREFIX} clear {self.dev_id} control page",
+        )
+
+    async def _async_reset_control_page(self, targets: frozenset[str]) -> None:
+        """Empty the Control page, then keep only what the device re-declares.
+
+        A live ``attributes`` is the firmware saying "new connection".  The
+        Control page is a mirror of *one* connection's objects, so it is emptied
+        right away: every object in *targets* loses its retained config, and Home
+        Assistant's MQTT integration removes the entity together with it.  The
+        device then publishes its own set, and each config that arrives creates a
+        fresh entity - the page fills up in exactly the order the firmware talks,
+        which is what makes an MQTT -> MQTTS switch visible instead of a stale
+        mixture of both links.
+
+        The one race this cannot avoid is a config that arrives **while** the
+        clear is running: Home Assistant creates the entity, the empty payload we
+        had already published deletes it again, and the device has no reason to
+        publish it a second time.  ``_reset_payloads`` holds those payloads, and
+        they are replayed here once the clear is finished, so a working control
+        can never be lost to the ordering.
+
+        ``switch/<dev>`` is in *targets* like every other Control object: it is
+        no longer deleted on sight, and the page it must follow is the one the
+        device publishes after this marker - which, in the live firmware log,
+        is published ~0.1 s after ``attributes``.  So the row is withdrawn and
+        immediately re-created by the firmware's own config, exactly like the
+        ``number`` / ``select`` / ``button`` rows.
+        """
+        try:
+            for topic in sorted(targets):
+                await self._async_withdraw(topic)
+
+            payloads = self._reset_payloads
+            self._reset_payloads = {}
+            self._resetting = False
+            for topic, text in sorted(payloads.items()):
+                await self._async_readd_config(topic, text)
+
+            # Everything the device did **not** re-declare inside the grace
+            # window is put back by us.  Without this the page is lost for good:
+            # measured on four units, a reconnected firmware publishes nothing at
+            # all after its ``event/state`` unless it reads
+            # ``homeassistant/status = online``, so the clear above emptied
+            # 功率控制 / 定时下发 / EMS 模式 and nothing ever refilled them - the
+            # capability set shrank to device_state/event_state/quick_state and
+            # the Control page kept only 「计划与维护」 until the next restart.
+            #
+            # The notice itself is sent by the coordinator
+            # (``_handle_attributes``), so a device that does answer it re-declares
+            # inside this window and its own payload wins - the restore then finds
+            # the object already back and does nothing.  This is the safety net
+            # for a device that stays silent, and the reason a silent unit costs
+            # nothing instead of costing the whole page.
+            if self._reset_task is asyncio.current_task():
+                self._resetting = False
+            missing = [
+                t for t in sorted(targets) if t not in self._seen_this_pass(payloads)
+            ]
+            if missing:
+                await asyncio.sleep(RESET_RESTORE_GRACE_SECONDS)
+                missing = [
+                    t
+                    for t in missing
+                    if t not in self._live_topics and t in self._known_payloads
+                ]
+                for topic in missing:
+                    await self._async_readd_config(
+                        topic, self._known_payloads[topic], grant=True
+                    )
+
+            if targets:
+                _LOGGER.warning(
+                    "Cleared %d Control object(s) of %s on its new connection; "
+                    "%d re-declared and %d restored from the previous connection",
+                    len(targets),
+                    self.dev_id,
+                    len(payloads),
+                    len(missing),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - clearing is never worth breaking setup
+            _LOGGER.debug("Clearing the Control page failed", exc_info=True)
+        finally:
+            # Only clear the state if it is still *this* pass.  A newer
+            # ``attributes`` replaces the task, and the cancelled one finishing
+            # afterwards must not drop the reference to its successor - that
+            # would leave a task nothing can cancel at unload, and it would also
+            # wipe the topic set the newer pass is using.
+            if self._reset_task is asyncio.current_task():
+                self._reset_task = None
+                self._resetting = False
+                self._reset_topics = frozenset()
+
+    def _seen_this_pass(self, payloads: dict[str, str]) -> set[str]:
+        """Topics the device has already re-declared since the clear started.
+
+        Both the configs caught while the clear was running (``payloads``) and
+        the ones published live afterwards count - either way the object is back
+        on the broker with the device's own payload.
+        """
+        return set(payloads) | set(self._live_topics)
+
+    async def _async_readd_config(
+        self, topic: str, text: str, *, grant: bool = False
+    ) -> None:
+        """Put a discovery config back with the device's own payload.
+
+        Two callers, one meaning - *this object exists*:
+
+        * the configs the device published while the page was being cleared
+          (``_reset_payloads``), replayed so the clear cannot delete them, and
+        * the configs the device did **not** re-declare inside the grace window,
+          put back from ``_known_payloads`` so a silent unit still has a Control
+          page.
+
+        ``grant`` records the capability for the second case only: a payload that
+        arrived live was already reported by ``_on_discovery_message``, while a
+        restored one is our own publish and would therefore never grant anything
+        - ``_report_object`` deliberately ignores a non live config.  Without it
+        the config would be back on the broker but ``entity_gate`` would keep the
+        entity disabled, i.e. the page would still be empty.
+        """
+        path = _object_path(topic)
+        if path is None:
+            return
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(payload, dict):
+            return
+
+        patch = self._patches.get(path)
+        if patch is not None:
+            patch(self.dev_id, payload)
+        _patch_availability(self.dev_id, payload)
+
+        rendered = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        self._mark_own_publish(topic)
+        try:
+            await mqtt_util.async_publish(
+                self.hass, topic, rendered, qos=1, retain=True
+            )
+        except Exception:  # noqa: BLE001 - never break the entry on a publish error
+            self._own_publishes.pop(topic, None)
+            _LOGGER.warning(
+                "Unable to restore discovery config on %s", topic, exc_info=True
+            )
+            return
+
+        # The device really did publish it on this connection, so the prune must
+        # count it as evidence rather than as a leftover.
+        self._live_topics.add(topic)
+        if grant:
+            # It also exists for the entity gate: a restored object is ours on the
+            # wire, so it can never prove a capability by the normal route.
+            self._seen_objects.add(path)
+            if self.on_object is not None:
+                capability = dict(_capability_objects(self.dev_id)).get(path)
+                if capability is not None:
+                    self.on_object(capability, True)
+        _LOGGER.debug("Restored discovery config on %s after the clear", topic)
+
     @callback
     def async_shutdown(self) -> None:
         """Stop watching discovery topics."""
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+
+    @callback
+    def _is_removed(self, path: str) -> bool:
+        """True when *path* names a retired object that is deleted on sight.
+
+        Only :data:`LEGACY_DISCOVERY_OBJECTS` (the ``text/<dev_id>/tou_*``
+        group) reach this test.  Every other object - ``switch`` included - is
+        governed by the live ``attributes`` marker instead: the page is emptied
+        there and filled by what the device publishes afterwards.
+
+        The set is built per node id, because the same physical unit can hold
+        retained configs under more than one prefix - measured: an entry named
+        ``MSA-4162A0211FDE`` also carried a full ``RMI-4162A0211FDE`` set.  Only
+        ``path in self._removed`` was checked before, so every object under the
+        ghost node slipped through and its entities came back on each start.
+
+        Matching is by **path shape**, with the node id taken from the path
+        itself and required to be one of this unit's own ids, so a path belonging
+        to another device can never match.
+
+        The 「维护」 buttons are **not** covered here - see
+        :meth:`_is_stale_maintenance`, which only withdraws the copy a *retired*
+        node id left behind; whether the current node's copy stays is decided by
+        :meth:`_async_reset_control_page`, which empties the page on every live
+        ``attributes`` and lets the device's own publishes rebuild it.
+        """
+        if path in self._removed:
+            return True
+        node = path.split("/")[1] if path.count("/") >= 1 else None
+        if node is None or node == self.dev_id:
+            return False
+        if node not in self._node_ids:
+            return False
+        # Re-test the same shape under this unit's own id: whatever we delete for
+        # the entry's serial is also deleted when the ghost node carries it.
+        component, _, rest = path.partition("/")
+        _, _, suffix = rest.partition("/")
+        candidate = f"{component}/{self.dev_id}" + (f"/{suffix}" if suffix else "")
+        return candidate in self._removed
+
+    @callback
+    def _is_stale_maintenance(self, path: str) -> bool:
+        """True when a 「维护」 object belongs to a **retired** registration.
+
+        The three 「维护」 buttons - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - are
+        the one conditional case in this module, because the integration has no
+        ``button`` platform and the only source is the firmware's own discovery
+        object.  Whether the object should exist is decided by exactly the rule
+        the rest of the integration uses: **did the current connection announce
+        it live?**
+
+        That rule is applied in two places, and deliberately not here:
+
+        * a **live** publish is kept - the unit really implements the action, so
+          Home Assistant's MQTT integration is allowed to create the entity and
+          the Control card offers the row;
+        * **absence** is decided by :meth:`_async_prune`, which needs live
+          evidence for the connection and ``PRUNE_CONFIRMATIONS`` successive
+          misses before it withdraws a config.  Together with
+          :meth:`_purge_orphan_entities` that also drops the registry row.
+
+        This test therefore only answers the one question that can be decided
+        from the path alone: **is this copy left over from a node id this entry
+        no longer uses?**  A ghost node's payload describes an earlier
+        registration, so it is always stale.  The unit's own node id is never
+        treated as stale here, and neither is another device's.
+
+        Answering "was it retained" instead was tried and is wrong: the broker
+        replays retained configs to every new subscriber, so a unit that
+        published the objects live *before* Home Assistant subscribed looks
+        identical to a zombie.  Deleting on that signal wiped three working
+        configs - measured on ``GLQ-4160A0219B93``, whose ``.../reboot/config``
+        was deleted 159 ms after being delivered even though that same unit had
+        announced all three objects live.
+        """
+        if _maintenance_suffix(path) is None:
+            return False
+        parts = path.split("/")
+        node = parts[1] if len(parts) > 1 else None
+        # ``node not in self._node_ids`` means another physical unit, which this
+        # patcher must never touch even though its subscription patterns would
+        # not have delivered the message in the first place.  Same guard as
+        # ``_is_removed``.
+        return node is not None and node != self.dev_id and node in self._node_ids
 
     @callback
     def _report_object(self, path: str, live: bool) -> None:
@@ -558,6 +1060,16 @@ class FirmwareDiscoveryPatcher:
         # something new.  Only the second may justify an entity.
         live = getattr(msg, "retain", True) is False
         text = mqtt_util.payload_to_text(msg.payload)
+        if live and text is not None and self._resetting and msg.topic in self._reset_topics:
+            # A config that arrived while the page was being cleared.  Home
+            # Assistant is creating the entity for it and the empty payload the
+            # clear already published is about to delete it again, so the
+            # device's own text is kept here and replayed when the clear is
+            # done - see ``_async_reset_control_page``.  Recorded **before** the
+            # own-publish test on purpose: our own echo is a valid config too
+            # and restoring it is harmless, while missing a real one costs a
+            # working row until the next connection.
+            self._reset_payloads[msg.topic] = text
         if live and self._is_own_publish(msg.topic):
             # The echo of a payload this integration wrote.  It says nothing
             # about what the device implements, so it is neither proof of a
@@ -586,9 +1098,34 @@ class FirmwareDiscoveryPatcher:
         if text is None:
             return
 
-        if path in self._removed:
+        if self._is_removed(path):
             self.hass.async_create_task(self._async_remove(msg.topic))
             return
+
+        # A 「维护」 object under a **retired** node id is withdrawn on sight.
+        # The current node id is deliberately not touched here: whether its copy
+        # should stay is decided by the prune, which needs live evidence for the
+        # connection (see ``_is_stale_maintenance``).
+        if self._is_stale_maintenance(path):
+            self.hass.async_create_task(self._async_remove(msg.topic))
+            return
+
+        # Only the entry's own node id may be patched and only it may justify a
+        # capability.  A ghost node's retained payload describes some earlier
+        # registration of this unit, so repairing it would keep that registration
+        # alive - the opposite of what the cleanup is for.  It is left to the
+        # prune, which deletes it once this connection has proven the unit links
+        # under its current id.
+        if _node_id(msg.topic) != self.dev_id:
+            return
+
+        # Remember the device's own text for this object.  It is the only record
+        # of what an object looked like, and the clear pass needs it to put an
+        # object back when the device does not re-declare it - see
+        # ``_async_reset_control_page``.  Recorded before the patch test on
+        # purpose: a payload that needs no patch is just as valid a copy, and a
+        # restore re-renders it through the patches anyway.
+        self._known_payloads[msg.topic] = text
 
         self._report_object(path, live)
 
@@ -664,6 +1201,28 @@ class FirmwareDiscoveryPatcher:
         # was taken off the broker rather than merely being hidden.
         _LOGGER.warning("Removed stale MQTT discovery config on %s", topic)
 
+    async def _async_withdraw(self, topic: str) -> None:
+        """Withdraw a config the page clear is emptying.
+
+        Same mechanism as :meth:`_async_remove` - an empty retained payload is
+        what deletes a discovery object, and Home Assistant's MQTT integration
+        removes the entity with it - but at ``INFO``: a reconnect legitimately
+        empties and rebuilds these rows, so ``WARNING`` per object would read
+        like a fault on a unit that is working exactly as intended.  The caller
+        logs the summary line instead.
+        """
+        self._mark_own_publish(topic)
+        try:
+            await mqtt_util.async_publish(self.hass, topic, "", qos=1, retain=True)
+        except Exception:  # noqa: BLE001 - never break the entry on a publish error
+            self._own_publishes.pop(topic, None)
+            _LOGGER.warning(
+                "Unable to withdraw discovery config on %s", topic, exc_info=True
+            )
+            return
+
+        _LOGGER.info("Withdrew MQTT discovery config on %s", topic)
+
     # ------------------------------------------------------------------
     # pruning stale retained configs
     # ------------------------------------------------------------------
@@ -717,27 +1276,59 @@ class FirmwareDiscoveryPatcher:
                 self._prune_pending = False
                 self.async_schedule_prune(source)
                 return
-            # Mark this connection as handled even when there is nothing to do,
-            # so an offline device cannot schedule a fresh pass on every tick.
-            self._pruned_session = session
             if not self._live_topics:
                 # Nothing was published live, so the device is not connected and
                 # every config here came from the broker's replay.  Absence of a
                 # live publish proves nothing about the device - deleting on it
                 # would wipe a working setup the moment it went offline.
+                #
+                # This must return **without** marking the session handled.  Doing
+                # so was a real bug: a connection whose evidence had not arrived
+                # inside ``PRUNE_DELAY_SECONDS`` was recorded as "already pruned",
+                # so the pass never ran again for that session and nothing was
+                # ever deleted - measured as zero occurrences of the "Pruned"
+                # summary across 40 000 log lines.  ``_prune_pending`` is cleared
+                # by the ``finally`` below, so the next coordinator tick
+                # reschedules and the pass retries until the burst arrives.
                 _LOGGER.debug(
-                    "No live discovery config seen for %s, skipping prune",
+                    "No live discovery config seen yet for %s, deferring prune",
                     self.dev_id,
                 )
                 return
 
+            # Mark this connection as handled only once the pass can actually act
+            # on its evidence, so an offline device cannot schedule a fresh pass
+            # on every tick while a connected one is never starved.
+            self._pruned_session = session
+
             # What the device itself announced this connection is the keep-set.
             live = set(self._live_topics)
-            # Only objects this integration has an opinion about may be deleted.
-            # Everything else on the discovery topic belongs to the firmware
-            # (``sensor/<SN>/soc``, ``sensor/<SN>/bat_p``, ...) and is none of our
-            # business - those entities are the device's own and must survive.
-            managed = {path for path, _ in _capability_objects(self.dev_id)}
+
+            # Now that there is real evidence, drop the registry rows of the
+            # objects this connection did **not** announce.  This is the only
+            # moment the decision can be made correctly: nothing is purged
+            # without live evidence any more, so 设备开关 keeps its row exactly
+            # when its config was announced on this connection, and a 「维护」
+            # button row is kept whenever its ``/config`` is in ``live``.
+            self._purge_orphan_entities(live)
+            # Only objects this integration has *decided to delete* may be
+            # deleted here.  This deliberately is NOT ``_capability_objects()``:
+            # those are the Control-page objects, and their fate is decided
+            # instantly by ``_async_reset_control_page`` on every live
+            # ``attributes`` - a row the newest connection did not re-declare is
+            # already gone long before this pass runs.  Repeating that decision
+            # here would delete on *silence* instead of on a marker, and silence
+            # is exactly what an offline or slow unit looks like.
+            #
+            # What is left is the retired ``tou_*`` objects (``_removed``, which
+            # ``_is_removed()`` also deletes on sight) plus the three 「维护」
+            # buttons, whose fate is this prune: they are the one group the
+            # integration cannot create itself, so a config the firmware left
+            # behind must be withdrawn here.  Anything else on the discovery
+            # topic belongs to the firmware (``sensor/<SN>/soc``,
+            # ``sensor/<SN>/bat_p``, ...) and is none of our business - those
+            # entities are the device's own and must survive.
+            managed = set(self._removed) | set(_maintenance_objects(self.dev_id))
             retired_nodes = set(_legacy_node_ids(self.dev_id))
 
             stale: list[str] = []

@@ -17,10 +17,17 @@ Two deliberate limitations:
 
 * No persistence across a Home Assistant restart.  A value re-imposed days later
   would be a surprise, so arming it is always an explicit act.
-* It stops itself when the device is switched away from ``mqtt_ctrl``.  Every
-  other EMS mode ignores ``power_ctrl``, so continuing would only add broker
-  traffic and leave a stale value waiting to be applied the moment somebody
-  switches back.
+
+The beat is **not** stopped when the reported EMS mode is something other than
+``mqtt_ctrl``.  That rule was written while the integration published
+``hoymiles/<dev>/ems_mode/state`` itself and echoed every command onto it, so
+the mode it read was the one the user had just asked for.  Nothing of the sort
+exists any more: ``HoymilesCoordinator.ems_mode`` now returns the firmware's own
+report, and that report is demonstrably unreliable - ``RMI-4161A0209FF6``
+(firmware 01.05.00) acknowledges ``mqtt_ctrl`` and still reports ``general``,
+and the slave units of a micro-inverter group publish no ``ems_mode`` field at
+all.  Stopping on it silently disarmed the lease on those units a period after
+the user armed it, with the only trace being an error string on the sensor.
 """
 
 from __future__ import annotations
@@ -95,6 +102,9 @@ class PowerCtrlKeepAlive:
         self._last_at: int | None = None  # epoch milliseconds
         self._error: str | None = None
         self._errors_in_a_row = 0
+        # True once the "reported mode is not mqtt_ctrl" warning was logged for
+        # the current run, so a 30 s beat does not repeat it forever.
+        self._mode_warned = False
 
     # ------------------------------------------------------------------
     # state
@@ -231,13 +241,23 @@ class PowerCtrlKeepAlive:
         if not self._enabled:
             return
 
-        # Leaving mqtt_ctrl makes the value a no-op.  Stopping is friendlier than
-        # publishing into the void, and it means a stale power limit cannot be
-        # re-imposed the moment somebody switches back.
+        # The reported EMS mode is logged but never acted on - see the module
+        # docstring for why it cannot serve as a gate any more.  Telling the
+        # user that the value may be ignored is still useful; silently dropping
+        # the beat is not.
         mode = getattr(self._coordinator, "ems_mode", None)
-        if mode is not None and mode != EMS_MODE_MQTT_CTRL:
-            await self.async_stop(f"EMS mode is {mode}, not {EMS_MODE_MQTT_CTRL}")
-            return
+        if mode is not None and mode != EMS_MODE_MQTT_CTRL and not self._mode_warned:
+            self._mode_warned = True
+            _LOGGER.warning(
+                "Power control keep-alive for %s: the device reports EMS mode "
+                "%s, not %s, so it may ignore the value - the beat is kept "
+                "running because that report is not reliable",
+                self._dev_id,
+                mode,
+                EMS_MODE_MQTT_CTRL,
+            )
+        elif mode == EMS_MODE_MQTT_CTRL:
+            self._mode_warned = False
 
         if self._power is None:  # pragma: no cover - start() always sets it
             await self.async_stop("no power value")

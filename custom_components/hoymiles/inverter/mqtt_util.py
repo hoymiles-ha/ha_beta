@@ -79,6 +79,25 @@ async def async_publish(
     await mqtt.async_publish(hass, topic_str, dumps(payload), qos, retain)
 
 
+# How long after a notice sent *in answer to* an ``attributes`` marker another
+# marker is treated as the device answering that notice, not as a reconnect.
+#
+# The firmware replies to ``online`` with a fresh live ``attributes`` plus its
+# burst - measured on MI-4162A02ABE95: the marker came back 0.1 s after the
+# notice, then ``switch`` / ``number`` / ``select`` / ``button``.  Answering
+# *that* marker again would loop (attributes -> online -> attributes -> ...),
+# bumping the session and making ``entity_gate`` rebuild every entity per round.
+#
+# It is a short window and it is measured from the notice this integration sent
+# in response to a marker, not from any notice: the installation-wide start-up
+# notice goes out when Home Assistant boots, while the device only connects
+# later (measured 6.3 s later on this LAN).  A window measured from *that*
+# notice suppressed the very answer the device needed - the Control page stayed
+# empty - which is why the guard lives in the coordinator and covers only the
+# notices it sends itself.
+NOTICE_ANSWER_GUARD_SECONDS: float = 5.0
+
+
 async def async_announce_ha_online(
     hass: HomeAssistant, dev_id: str, *, force: bool = False
 ) -> None:
@@ -103,13 +122,13 @@ async def async_announce_ha_online(
     device that sleeps through this one is retried on the next setup, and
     nothing about entity creation depends on it.
 
-    ``ANNOUNCE_MIN_INTERVAL_SECONDS`` debounces it per device.  A unit that
-    answers the notice by re-announcing on ``attributes`` would otherwise be
-    answered again, and the two topics could ping-pong.  A duplicate *is* cheap
-    for the device but not for the discovery patcher: every round makes it
-    re-examine and re-report its whole object set.  One notice per window is the
-    same request the protocol describes, so a reconnect inside the window is
-    already covered by the notice that just went out.
+    ``ANNOUNCE_MIN_INTERVAL_SECONDS`` debounces the ordinary callers per device, so
+    a reload inside the window does not repeat a notice the unit just read.  The
+    coordinator passes ``force=True``: its answer to an ``attributes`` marker is
+    the one notice that must never be swallowed by that debounce (measured: the
+    start-up notice went out 6.3 s before the unit announced itself, so the
+    answer was dropped and the page stayed empty), and it carries its own loop
+    guard in ``_notice_answered_at`` instead.
     """
     if not force:
         now = time.monotonic()
@@ -119,7 +138,10 @@ async def async_announce_ha_online(
                 "Skipping the online notice for %s, one was just sent", dev_id
             )
             return
-        _ANNOUNCED_AT[dev_id] = now
+    # ``force`` bypasses the debounce but still records the time: the guard the
+    # coordinator keeps for its own answering notices is measured from here, and
+    # a forced notice that left no trace would be invisible to it.
+    _ANNOUNCED_AT[dev_id] = time.monotonic()
 
     try:
         await async_publish(
@@ -128,8 +150,9 @@ async def async_announce_ha_online(
         # WARNING rather than debug on purpose: this is the single message that
         # decides whether a reconnected unit ever republishes its topics, and
         # "the device came back but nothing appeared" is otherwise untraceable.
-        # It is debounced to at most one line per device per
-        # ``ANNOUNCE_MIN_INTERVAL_SECONDS``, so it never floods the log.
+        # The debounce above keeps it to at most one line per device per
+        # ``ANNOUNCE_MIN_INTERVAL_SECONDS``, and the coordinator's own guard keeps
+        # its forced answers to one per ``NOTICE_ANSWER_GUARD_SECONDS``.
         _LOGGER.warning("Announced Home Assistant online for %s", dev_id)
     except Exception:  # noqa: BLE001 - never break a caller over a notification
         _LOGGER.debug(

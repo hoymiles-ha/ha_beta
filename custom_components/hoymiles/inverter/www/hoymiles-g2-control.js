@@ -46,36 +46,43 @@
  *   show_phase: true            # optional, default true
  *   show_power_ctrl: true       # optional, default true
  *   show_ems: true              # optional; the EMS mode row. Omitted, it shows
- *                               # only while the unit is not a follower - the
- *                               # document lists `ems_mode` under 「主机和单机」,
- *                               # so a `slave` answers "not supported" to the
- *                               # command and gets no row (see below).
+ *                               # only when the device declares the `ems_mode`
+ *                               # entity. A slave gets no row unless its firmware
+ *                               # really announces the object (see below).
  *   show_tou: true              # optional; the TOU plan row. Omitted, it shows
  *                               # only when the device actually publishes
  *                               # `tou_plan_status` - a micro inverter has no
  *                               # TOU feature at all, so it gets no row.
  *   show_log: true              # optional, default true; the MQTT log row
- *   show_factory_reset: true    # optional; the factory-reset row. Omitted, it
- *                               # follows the product id: protocol §29 declares
- *                               # the command for HiFlow / HiFlow Pro only, so a
- *                               # storage unit gets no row rather than a dead
- *                               # button.
- *   show_ble_pin_reset: true    # optional; the BLE PIN reset row (protocol
- *                               # §31), decided the same way as the row above.
+ *   show_factory_reset: true    # optional, **default false**. The three
+ *                               # 「维护」 rows - this one, `show_reboot` and
+ *                               # `show_ble_pin_reset` - are opt-in only. The
+ *                               # integration ships no `button` platform, so
+ *                               # those entities can only come from a retained
+ *                               # MQTT discovery config owned by another
+ *                               # integration, which is not proof that this
+ *                               # device supports the command. Set it to `true`
+ *                               # on a dashboard that really wants the row.
+ *   show_ble_pin_reset: true    # optional, **default false**; the BLE PIN
+ *                               # reset row (protocol §31).
+ *   show_reboot: true           # optional, **default false**; the reboot row.
  *   show_topics: true           # optional, default false; show the MQTT topic
  *                               # of every row (engineering detail)
  *   subtitle: false             # optional; hide the grey line under the title
  *
- * Role gating (protocol §32 「状态事件」).  Once this unit's `system_role`
- * sensor reads `slave`, every row whose command topic the document limits to
- * 「主机和单机」 is dropped outright: EMS mode, the power-control lease, the
- * output limit, the per-phase limit and the TOU plan.  A follower answers
- * "not supported" to all of them, so the earlier behaviour - showing the whole
- * panel with nothing behind it - was five dead controls in a row.  Everything
- * marked 「不限」 stays: the power switch and its reboot / PIN / factory-reset
- * buttons work on any role.  An unread role (`unknown`, or the topic not heard
- * from yet) keeps every row, because "not heard yet" is not "follows a master"
- * - and a hard `show_*` override cannot bring a slave's dead row back either.
+ * Role and capability.  Protocol §32 「状态事件」 carries the role and the
+ * document lists the rows whose command topic it limits to 「主机和单机」: EMS
+ * mode, the power-control lease, the output limit, the per-phase limit and the
+ * TOU plan.  A follower answers "not supported" to all of them, so an early
+ * build dropped those rows outright the moment `system_role` read `slave`.
+ * That overreached: a slave whose firmware *does* announce one of those
+ * objects - measured on the MQTT-prefixed units - lost a row the device really
+ * serves.  The decision is therefore left to `_hasEntity()` alone, the same
+ * test every other optional row uses: the row appears when the firmware
+ * declared the object and disappears when it did not.  A slave that declares
+ * nothing (the common case) loses the whole panel, exactly as before; the
+ * power switch and the reboot / PIN / factory-reset buttons are unaffected
+ * because they were never role-gated.
  *
  * The layout follows the iOS settings idiom: small grey section headers, one
  * rounded group per section, rows of icon + name + right-aligned control, and
@@ -209,11 +216,6 @@ function _hmControlRegister() {
 
   const PING_MS = 8000; // how long the "sent" confirmation stays visible
 
-  /* Protocol V0.6.9 §9: mode changes are answered on ems_mode/ack.  An
-   * explicit error status reverts the selection; no answer within this window
-   * is not a rejection and keeps the requested mode. */
-  const EMS_ACK_TIMEOUT_MS = 10000;
-
   /* Power control is a *lease*, not a setting: the firmware remembers the last
    * `power_ctrl` for about a minute and then falls back to `output_power`. A
    * single send therefore produces a burst that matches the requested wattage
@@ -258,6 +260,48 @@ function _hmControlRegister() {
   const LOG_MAX = 200;          // entries kept (quick/state alone is one a second)
   const LOG_PAYLOAD_MAX = 1200; // characters shown per entry before truncating
   const LOG_QOS = 0;            // observing only: never add broker load
+
+  /* How long the card waits for the `ems_mode/ack` answer after issuing an EMS
+     mode command.  Same window as the storage card's `EMS_ACK_TIMEOUT_MS`: the
+     device normally answers within a second, so this only bounds the wait for
+     a unit that never answers at all. */
+  const EMS_ACK_WAIT_MS = 10000;
+
+  /* Device answers to `ems_mode/command`.  Mirrors `EMS_MODE_ACK_STATUS` in
+     `const.py`; the card prints its own wording because the popup is a sentence,
+     not a status code. */
+  const EMS_ACK_TEXT = {
+    0: {
+      en: "EMS mode configured successfully",
+      zh: "EMS 模式配置成功",
+    },
+    1: {
+      en: "General configuration error",
+      zh: "通用配置错误",
+    },
+    2: {
+      en: "A Bluetooth micro inverter exists in the system, this mode is not supported",
+      zh: "系统中存在蓝牙微逆，该模式不支持",
+    },
+    3: {
+      en: "Master/slave role mismatch, this mode is not supported",
+      zh: "主从机角色不匹配，该模式不支持",
+    },
+    4: {
+      en: "Another meter already exists in the system. To use an MQTT meter, delete the original meter in the Hoymiles Home app first",
+      zh: "系统中已存在其他电表，如确实需要使用 MQTT 电表，请到禾迈 Home App 中删除原电表",
+    },
+  };
+
+  /* How long a command may hold the progress dialog before it is treated as
+     dead.  A publish either answers or rejects in well under a second, so an
+     action still "running" after a few seconds is a stuck one - and it must not
+     be allowed to swallow every later click in silence.  Same rule (and the
+     same constant) as the storage card. */
+  const STALE_ACTION_MS = 8000;
+  /* An action that legitimately waits for the device (a mode change, a
+     restart) is given its own, much larger limit. */
+  const LONG_ACTION_MS = 120000;
 
   /* Power on/off is slow: the firmware has to bring the PCS (and the packs)
      down or up again, so the card shows the requested state as pending until
@@ -576,6 +620,10 @@ function _hmControlRegister() {
            pre-command value - undid the optimistic state and made the row look
            unresponsive. */
         _timerPending: { type: String },
+        /* The progress dialog (`_busyDialog`), or null when nothing is running.
+           Same shape as the storage card's: { title, steps, state, started,
+           limit, message }. */
+        _busy: { type: Object },
       };
     }
 
@@ -602,9 +650,10 @@ function _hmControlRegister() {
          select's state topic is event driven and never echoes a command, so the
          row has to trust the user's pick (see `_emsMode`). */
       this._emsCommandAt = 0;
-      /* In-flight EMS mode command waiting for ems_mode/ack (V0.6.9 §9). */
-      this._emsPending = null;
-      this._emsAckGen = 0;
+      /* The progress dialog the EMS command answers in, plus its auto-close
+         timer.  Same machinery as the storage card's `_busy`. */
+      this._busy = null;
+      this._busyTimer = null;
       /* MQTT log. The entries live in `_log` (the source of truth) and are
          appended to the DOM by hand - see `_syncLogDom` for why. */
       this._logOpen = false;
@@ -887,6 +936,73 @@ function _hmControlRegister() {
                  border-radius: 12px;
                  background: var(--secondary-background-color, rgba(120,120,128,.12)); }
         .toast.err { color: var(--error-color); }
+
+        /* ================================================================== *
+         * Progress dialog
+         *
+         * Same look and behaviour as the storage card's (www/hoymiles-control.js):
+         * a fixed overlay outside the card, one step per thing the command has
+         * to do, a progress bar that fills as the steps complete, and a reason
+         * left behind when one of them fails. The EMS mode command uses it so
+         * both families of card answer the same way.
+         * ================================================================== */
+        .overlay { position: fixed; inset: 0; z-index: 9999;
+                   display: flex; align-items: center; justify-content: center;
+                   padding: 20px; background: rgba(0,0,0,.34);
+                   backdrop-filter: blur(3px);
+                   -webkit-backdrop-filter: blur(3px); }
+        .modal { width: min(430px, 100%); box-sizing: border-box;
+                 padding: 20px 22px 18px; border-radius: 18px;
+                 background: var(--card-background-color, #fff);
+                 color: var(--primary-text-color);
+                 box-shadow: 0 18px 48px rgba(0,0,0,.28); }
+        .modal .m-title { display: flex; align-items: center; gap: 9px;
+                          font-size: 15px; font-weight: 600; }
+        /* The storage card's dialog styles the spinner only inside a step, so
+           its title spinner has no size and paints nothing at all. The title is
+           the first thing the eye lands on, so the ring is given its geometry
+           here too. */
+        .modal .m-title .spin { width: 13px; height: 13px; border-radius: 50%;
+                                border: 2px solid var(--primary-color);
+                                border-right-color: transparent;
+                                animation: hm-spin .8s linear infinite; }
+        .modal .m-sub { margin-top: 4px; font-size: 12.5px; line-height: 1.45;
+                        color: var(--secondary-text-color); }
+        .pbar { position: relative; height: 5px; margin: 14px 0 12px;
+                border-radius: 999px; overflow: hidden;
+                background: var(--secondary-background-color, rgba(120,120,128,.18)); }
+        .pbar .pfill { height: 100%; width: 0; border-radius: 999px;
+                       background: var(--primary-color);
+                       transition: width .28s ease; }
+        .modal.err .pbar .pfill { background: var(--error-color); }
+        .modal.ok .pbar .pfill { background: var(--success-color, #0da035); }
+
+        .steps { display: flex; flex-direction: column; gap: 7px;
+                 font-size: 13px; line-height: 1.4; }
+        .steps .st { display: flex; align-items: flex-start; gap: 9px;
+                     color: var(--secondary-text-color); }
+        .steps .st .mk { flex: 0 0 16px; display: inline-flex;
+                         justify-content: center; font-size: 12px;
+                         line-height: 1.5; }
+        .steps .st.active { color: var(--primary-text-color); font-weight: 500; }
+        .steps .st.done { color: var(--primary-text-color); }
+        .steps .st.done .mk { color: var(--success-color, #0da035); }
+        .steps .st.failed { color: var(--error-color); }
+        .steps .st .spin { width: 12px; height: 12px; margin-top: 1px;
+                           border-radius: 50%;
+                           border: 2px solid var(--primary-color);
+                           border-right-color: transparent;
+                           animation: hm-spin .8s linear infinite; }
+
+        .m-msg { margin-top: 14px; font-size: 12.5px; line-height: 1.5;
+                 padding: 10px 12px; border-radius: 11px;
+                 background: var(--secondary-background-color, rgba(120,120,128,.12)); }
+        .modal.err .m-msg { color: var(--error-color);
+                            background: rgba(219, 68, 55, .12); }
+        .m-foot { display: flex; justify-content: flex-end; gap: 8px;
+                  margin-top: 14px; }
+        .m-foot .r-sub { font-size: 12.5px;
+                         color: var(--secondary-text-color); }
       `;
     }
 
@@ -920,8 +1036,12 @@ function _hmControlRegister() {
         delete this._optimistic.switch;
         delete this._optimistic.ems_mode;
         this._emsCommandAt = 0;
-        this._emsPending = null;
-        this._emsAckGen += 1;
+        /* The old device's dialog must not survive the switch. */
+        if (this._busyTimer) {
+          clearTimeout(this._busyTimer);
+          this._busyTimer = null;
+        }
+        this._busy = null;
       }
     }
 
@@ -1554,6 +1674,28 @@ function _hmControlRegister() {
       }
     }
 
+    /**
+     * Publish a command and let the failure reach the caller.
+     *
+     * `_publish` swallows the error into a toast, which is right for the rows
+     * whose only feedback is that toast. The dialog needs the exception so it
+     * can end red with the reason instead - same split as the storage card's
+     * `_publish` / `_publishRaw`.
+     */
+    async _publishRaw(topic, payload) {
+      if (!this._hass || typeof this._hass.callService !== "function") {
+        throw new Error(this._t(
+          "No Home Assistant connection.", "没有 Home Assistant 连接。",
+        ));
+      }
+      await this._hass.callService("mqtt", "publish", {
+        topic,
+        payload: typeof payload === "string" ? payload : JSON.stringify(payload),
+        qos: 1,
+        retain: false,
+      });
+    }
+
     _showToast(message, isError = false) {
       this._toast = message;
       this._toastError = isError;
@@ -1689,120 +1831,366 @@ function _hmControlRegister() {
       };
     }
 
-    async _fetchEmsStatus() {
-      if (!this._hass || typeof this._hass.callWS !== "function") return null;
-      const dev = this._dev();
-      if (!dev) return null;
-      try {
-        return await this._hass.callWS({
-          type: "hoymiles/ems_mode/status",
-          dev_id: dev,
-        });
-      } catch (err) {
-        return null;
-      }
+    /**
+     * Switch the EMS mode, and answer the command in the progress dialog.
+     *
+     * The flow is the storage card's (`www/hoymiles-control.js` `_setEmsMode`):
+     * a dialog with one step per thing the command has to do, a progress bar
+     * that fills as they complete, and a green ✓ or a red ✕ left behind when it
+     * is over.  The difference is where the answer comes from: the storage unit
+     * has a backend transaction machine the card polls, while this family's
+     * integration turns every `ems_mode/ack` frame into the
+     * `sensor.<dev>_ems_mode_ack` entity, so the wait reads that entity's
+     * attributes (`status` 0..4 plus the coordinator's `seq` stamp).
+     */
+    _setEmsMode(mode) {
+      const previous = this._emsMode();
+      if (mode === previous) return; // already there
+      const steps = [
+        this._t(`Publish the mode command (${mode})`, `下发模式命令（${mode}）`),
+        this._t(
+          `Wait for the device acknowledgement (max ${EMS_ACK_WAIT_MS / 1000} s)`,
+          `等待设备应答（最多 ${EMS_ACK_WAIT_MS / 1000} 秒）`,
+        ),
+      ];
+
+      this._runAction({
+        title: this._t("EMS mode", "EMS 模式"),
+        steps,
+        /* One publish plus the acknowledgement window, with a margin for a
+           broker round trip that hangs. */
+        limitMs: EMS_ACK_WAIT_MS + 10000,
+        run: async () => {
+          const waitStep = 1;
+          /* The answer that is already on the entity belongs to some earlier
+             command; the one we are about to issue must have a new stamp. */
+          const seen = this._emsAckInfo();
+          const baseSig = seen ? seen.sig : null;
+
+          this._busySet(0, "active");
+          this._optimistic.ems_mode = mode;
+          this._emsCommandAt = this._now();
+          this.requestUpdate();
+          try {
+            await this._publishRaw(
+              this._topic("select/<dev_id>/ems_mode/command"), mode,
+            );
+            this._busySet(0, "done");
+          } catch (err) {
+            /* Nothing reached the broker, so the command never happened: drop
+               the optimistic mode and let the dialog show the reason. */
+            delete this._optimistic.ems_mode;
+            this.requestUpdate();
+            throw err;
+          }
+
+          /* Leaving mqtt_ctrl makes the lease meaningless: the firmware ignores
+             `power_ctrl` in every other mode, so re-sending it would only add
+             broker traffic. The switch reflects that instead of staying on
+             while doing nothing. */
+          if (mode !== "mqtt_ctrl" && this._timerOn) this._setTimer(false);
+
+          this._busySet(waitStep, "active");
+          const result = await this._waitEmsAck(mode, baseSig, EMS_ACK_WAIT_MS);
+
+          if (!result.ok && !result.timeout) {
+            /* The device answered "no": put the row back on the mode that is
+               actually running (the device's own report when there is one, else
+               what the row showed before the command) and end the dialog red. */
+            this._busySet(waitStep, "failed");
+            const target = this._emsDeviceMode() || previous || "";
+            if (target) {
+              this._optimistic.ems_mode = target;
+              this._remember({ ems_mode: target });
+            } else {
+              delete this._optimistic.ems_mode;
+            }
+            this.requestUpdate();
+            throw new Error(this._emsAckErrorText(result));
+          }
+
+          this._busySet(waitStep, "done");
+          this._remember({ ems_mode: mode });
+          this.requestUpdate();
+          if (result.timeout) {
+            /* Silence is not a rejection: the requested mode is kept, exactly
+               like the storage card does, and the dialog says nobody answered. */
+            this._busyDone(this._t(
+              `No acknowledgement within ${EMS_ACK_WAIT_MS / 1000} s. The selected mode (${this._emsModeLabel(mode)}) was kept; check the device state later.`,
+              `设备在 ${EMS_ACK_WAIT_MS / 1000} 秒内没有应答，已保留所选模式（${this._emsModeLabel(mode)}），请稍后确认设备状态。`,
+            ), 5000);
+            return;
+          }
+          this._busyDone(this._t(
+            `The device accepted the new mode (${this._emsModeLabel(mode)}).`,
+            `设备已确认接受新模式（${this._emsModeLabel(mode)}）。`,
+          ));
+        },
+      });
     }
 
-    async _waitEmsAck(mode, baseSeq, timeoutMs = EMS_ACK_TIMEOUT_MS + 2000) {
+    /**
+     * Wait for a *fresh* `ems_mode/ack` answer, reading the sensor entity.
+     *
+     * A local poll of `hass.states` at the storage card's cadence (250 ms): the
+     * entity is pushed by the integration on every frame, so this costs nothing
+     * on the network and needs no websocket round trip.  `baseSig` is the stamp
+     * of the answer already there when the command was sent, so an older
+     * answer is never taken for the reply.
+     */
+    async _waitEmsAck(mode, baseSig, timeoutMs = EMS_ACK_WAIT_MS) {
       const started = this._now();
       while (this._now() - started < timeoutMs) {
-        const status = await this._fetchEmsStatus();
-        if (status) {
-          const seq = Number(status.seq || 0);
-          const state = String(status.state || "");
-          if (seq > baseSeq && status.mode === mode
-            && state !== "pending" && state !== "idle") {
-            if (state === "ok") return { ...status, ok: true };
-            return {
-              ...status,
-              ok: false,
-              timeout: state === "timeout" || Boolean(status.timeout),
-            };
-          }
+        const ack = this._emsAckInfo();
+        if (ack && ack.sig !== baseSig) {
+          if (ack.status === 0) return { ...ack, ok: true, timeout: false };
+          return { ...ack, ok: false, timeout: false };
         }
         const remaining = timeoutMs - (this._now() - started);
         if (remaining <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
       }
-      return { ok: false, timeout: true, mode, err_msg: "" };
+      return { ok: false, timeout: true, status: null, errMsg: "", mode };
     }
 
+    /** The sentence a rejected mode change ends with, status code and detail. */
     _emsAckErrorText(result) {
       const status = result && result.status != null ? String(result.status) : "?";
-      const detail = String((result && result.err_msg) || "").trim()
-        || this._t("no error message from device", "设备未提供错误信息");
+      const errMsg = String((result && result.errMsg) || "").trim();
+      const detail = errMsg && errMsg !== "success"
+        ? errMsg
+        : this._t("no error message from device", "设备未提供错误信息");
       return this._t(
-        `The device rejected the mode change (status ${status}): ${detail}. The previous mode was restored.`,
-        `设备拒绝切换模式（status ${status}）：${detail}。已恢复为原模式。`,
+        `The device rejected the mode change (status ${status}): ${this._emsAckText(result && result.status)} - ${detail}. The mode was restored to the previous one.`,
+        `设备拒绝切换模式（status ${status}）：${this._emsAckText(result && result.status)} - ${detail}。模式已恢复为原模式。`,
       );
     }
 
-    _revertEmsMode(previous) {
-      this._emsPending = null;
-      if (previous) {
-        this._optimistic.ems_mode = previous;
-        this._emsCommandAt = this._now();
-        this._remember({ ems_mode: previous });
-      } else {
-        delete this._optimistic.ems_mode;
-        this._emsCommandAt = 0;
-        this._remember({ ems_mode: "" });
+    /** The "EMS Mode Ack" sensor state, or null when this device has none.
+     *
+     * Read directly instead of through `_state()`: before the first command the
+     * entity exists with state `unknown`, and the attributes are the part the
+     * card needs.
+     */
+    _emsAckState() {
+      const entityId = this._resolve("ems_mode_ack", "sensor");
+      if (!entityId || !this._hass || !this._hass.states) return null;
+      return this._hass.states[entityId] || null;
+    }
+
+    /** The latest `ems_mode/ack` answer: { status, errMsg, sig }, or null.
+     *
+     * `sig` identifies *this* answer.  Every successful command produces the
+     * exact same payload, so the sensor state alone cannot tell a fresh answer
+     * from the previous one - the coordinator stamps each message with a `seq`
+     * (and `received_at`) attribute and that stamp is the signature.
+     */
+    _emsAckInfo() {
+      const state = this._emsAckState();
+      if (!state) return null;
+      const attrs = state.attributes || {};
+      if (attrs.status === undefined || attrs.status === null) return null;
+      const status = Number(attrs.status);
+      const errMsg = attrs.err_msg == null ? "" : String(attrs.err_msg);
+      const seq = attrs.seq === undefined || attrs.seq === null
+        ? null
+        : String(attrs.seq);
+      const at = attrs.received_at === undefined || attrs.received_at === null
+        ? null
+        : String(attrs.received_at);
+      const sig = seq !== null
+        ? `seq:${seq}`
+        : at !== null
+          ? `at:${at}:${String(attrs.status)}`
+          : `state:${String(state.last_updated || state.last_changed || "")}:${String(attrs.status)}`;
+      return { status: Number.isFinite(status) ? status : -1, errMsg, sig };
+    }
+
+    /** Localised text for one `ems_mode/ack` status code. */
+    _emsAckText(status) {
+      const entry = EMS_ACK_TEXT[status];
+      if (entry) return this._t(entry.en, entry.zh);
+      return this._t(`Unknown error (status ${status})`, `未知错误（状态 ${status}）`);
+    }
+
+    /** The mode label (`General` / `自发自用`) for a mode id, or the id itself. */
+    _emsModeLabel(mode) {
+      const hit = EMS_MODES.find((item) => item.id === mode);
+      return hit ? this._t(hit.en, hit.zh) : String(mode || "");
+    }
+
+    /* -------------------------- progress dialog -------------------------- */
+
+    /**
+     * Start a dialog. `steps` is a list of plain strings; every step starts as
+     * "todo" and is moved to active / done / failed by the action that owns it.
+     */
+    _busyStart(title, steps, longRun, limitMs) {
+      if (this._busyTimer) {
+        clearTimeout(this._busyTimer);
+        this._busyTimer = null;
       }
+      this._busy = {
+        title,
+        steps: (steps || []).map((text) => ({ text, state: "todo" })),
+        state: "running",
+        /* `started` tells a live action from one that died; `long` marks the
+           commands that are allowed to wait for the device. */
+        started: this._now(),
+        long: longRun === true,
+        /* An action can bring its own deadline: the EMS mode command waits for a
+           real acknowledgement, while everything else is stuck after a few
+           seconds. */
+        limit: limitMs > 0
+          ? limitMs
+          : (longRun === true ? LONG_ACTION_MS : STALE_ACTION_MS),
+        message: "",
+      };
       this.requestUpdate();
     }
 
-    async _setEmsMode(mode) {
-      const previous = this._emsMode() || this._emsDeviceMode() || "";
-      const gen = ++this._emsAckGen;
-      let baseSeq = 0;
+    _busySet(index, state, text) {
+      const busy = this._busy;
+      if (!busy || !busy.steps[index]) return;
+      busy.steps[index].state = state;
+      if (text) busy.steps[index].text = text;
+      this._busy = { ...busy };
+      this.requestUpdate();
+    }
+
+    /**
+     * Mark every step done and close the dialog on its own.
+     *
+     * `holdMs` lengthens the pause before it closes for actions whose result
+     * the user has been waiting a long time for (the acknowledgement window is
+     * ten seconds, so a 1.3 s flash of "done" is easy to miss); everything else
+     * keeps the short default.
+     */
+    _busyDone(message, holdMs) {
+      const busy = this._busy;
+      if (!busy) return;
+      for (const step of busy.steps) {
+        if (step.state !== "failed") step.state = "done";
+      }
+      this._busy = { ...busy, state: "ok", message: message || "" };
+      this.requestUpdate();
+      this._busyTimer = setTimeout(() => {
+        this._busyTimer = null;
+        this._busy = null;
+        this.requestUpdate();
+      }, holdMs > 0 ? holdMs : 1300);
+    }
+
+    /** Keep the dialog open and show why. The user closes it. */
+    _busyFail(message) {
+      const busy = this._busy;
+      if (!busy) return;
+      this._busy = {
+        ...busy,
+        state: "error",
+        message: message || this._t("The command failed.", "命令执行失败。"),
+      };
+      this.requestUpdate();
+    }
+
+    _busyClose() {
+      if (this._busyTimer) {
+        clearTimeout(this._busyTimer);
+        this._busyTimer = null;
+      }
+      this._busy = null;
+      this.requestUpdate();
+    }
+
+    /**
+     * Run one explicit command through the dialog.
+     *
+     * Every failure - a broker error, a device that never answers - ends up as
+     * the message of a red dialog, so the user never has to guess whether the
+     * command went through. Same contract as the storage card's `_runAction`.
+     */
+    async _runAction({ title, steps, run, longRun, limitMs }) {
+      /* One action at a time - but an action that never finished must not block
+         the card for ever. Past its own limit the old one is abandoned and the
+         new one runs, so the card can always be used again; until then the
+         click is ACKNOWLEDGED rather than silently dropped. */
+      if (this._busy && this._busy.state === "running") {
+        const limit = this._busy.limit
+          || (this._busy.long ? LONG_ACTION_MS : STALE_ACTION_MS);
+        if (this._now() - (this._busy.started || 0) < limit) {
+          this._showToast(this._t(
+            "Please wait - the previous command is still running.",
+            "请稍等，上一条命令还在执行中。",
+          ));
+          return;
+        }
+      }
+      this._busyStart(title, steps, longRun, limitMs);
       try {
-        const before = await this._fetchEmsStatus();
-        if (before && Number.isFinite(Number(before.seq))) baseSeq = Number(before.seq);
+        await run();
       } catch (err) {
-        baseSeq = 0;
+        const busy = this._busy;
+        if (busy) {
+          const active = busy.steps.findIndex((s) => s.state === "active");
+          if (active >= 0) this._busySet(active, "failed");
+        }
+        this._busyFail(String((err && err.message) || err || ""));
       }
-      if (gen !== this._emsAckGen) return;
-      this._optimistic.ems_mode = mode;
-      this._emsCommandAt = this._now();
-      this._emsPending = { mode, previous, at: this._now(), gen };
-      this._remember({ ems_mode: mode });
-      /* Repaint now: the row must show the new selection on the click itself and
-         not wait for the next state push to arrive. */
-      this.requestUpdate();
-      const sent = await this._publish(this._topic("select/<dev_id>/ems_mode/command"), mode,
-        `${this._t("EMS Mode", "EMS 模式")} → ${mode}`);
-      if (gen !== this._emsAckGen) return;
-      if (sent === false) {
-        this._revertEmsMode(previous);
-        return;
-      }
-      const result = await this._waitEmsAck(mode, baseSeq, EMS_ACK_TIMEOUT_MS + 2000);
-      if (gen !== this._emsAckGen) return;
-      if (!result.ok && !result.timeout) {
-        /* Explicit rejection only: restore the confirmed previous mode. */
-        const revertTo = result && result.previous != null
-          ? String(result.previous)
-          : previous;
-        this._revertEmsMode(revertTo);
-        this._showToast(this._emsAckErrorText(result), true);
-        return;
-      }
-      const timedOut = Boolean(result.timeout);
-      this._emsPending = null;
-      /* Success or silence: keep the requested mode.  Leaving mqtt_ctrl now
-         makes the lease meaningless, so the timer is switched off only after
-         the command was accepted (or timed out keeping the new mode). */
-      if (mode !== "mqtt_ctrl" && this._timerOn) this._setTimer(false);
-      this._optimistic.ems_mode = mode;
-      this._emsCommandAt = this._now();
-      this._remember({ ems_mode: mode });
-      this.requestUpdate();
-      if (timedOut) {
-        this._showToast(this._t(
-          `No acknowledgement within ${EMS_ACK_TIMEOUT_MS / 1000} s. The selected mode (${mode}) was kept; check the device state later.`,
-          `设备在 ${EMS_ACK_TIMEOUT_MS / 1000} 秒内没有应答，已保留所选模式（${mode}），请稍后确认设备状态。`,
-        ), false);
-      }
+    }
+
+    /** The progress dialog; empty string while nothing is running. */
+    _busyDialog() {
+      const busy = this._busy;
+      if (!busy) return "";
+      const steps = busy.steps || [];
+      const total = steps.length || 1;
+      const done = steps.filter((s) => s.state === "done").length;
+      const running = steps.some((s) => s.state === "active") ? 0.5 : 0;
+      const pct = busy.state === "ok"
+        ? 100
+        : Math.min(100, Math.round(((done + running) / total) * 100));
+      const failed = busy.state === "error";
+      const ok = busy.state === "ok";
+      return html`
+        <div class="overlay" role="dialog" aria-live="polite">
+          <div class="modal ${failed ? "err" : ""} ${ok ? "ok" : ""}">
+            <div class="m-title">
+              ${failed
+                ? html`<span style="color:var(--error-color)">✕</span>`
+                : ok
+                  ? html`<span style="color:var(--success-color, #0da035)">✓</span>`
+                  : html`<span class="spin"></span>`}
+              <span>${busy.title}</span>
+            </div>
+
+            <div class="pbar"><div class="pfill" style="width:${pct}%"></div></div>
+
+            <div class="steps">
+              ${steps.map((step) => html`
+                <div class="st ${step.state}">
+                  <span class="mk">${step.state === "done"
+                    ? "✓"
+                    : step.state === "failed"
+                      ? "✕"
+                      : step.state === "active"
+                        ? html`<span class="spin"></span>`
+                        : "○"}</span>
+                  <span>${step.text}</span>
+                </div>`)}
+            </div>
+
+            ${busy.message ? html`<div class="m-msg">${busy.message}</div>` : ""}
+
+            ${failed || ok ? "" : html`<div class="m-foot">
+              <span class="r-sub">${this._t("Please wait…", "请稍候…")}</span>
+            </div>`}
+            ${failed ? html`<div class="m-foot">
+              <button class="btn" @click=${() => this._busyClose()}>
+                ${this._t("Close", "关闭")}
+              </button>
+            </div>` : ""}
+          </div>
+        </div>`;
     }
 
     /** The mode the device itself reports, or "" when it is not known.
@@ -2628,15 +3016,19 @@ function _hmControlRegister() {
       // the row is dropped rather than shown as a control that does nothing.
       // The explicit `show_*` config still wins, for users who want it back.
       //
-      // The role is the second, harder gate.  Protocol §32 is the only place the
-      // firmware says whether this unit heads an installation or follows one,
-      // and a follower answers "not supported" to every 「主机和单机」 command:
-      // `ems_mode`, `power_ctrl`, `output_power`, `phase_output_power` and the
-      // whole `tou_*` family.  Rendering those rows on a slave was the reported
-      // problem - a full panel of controls that the device refuses.  An unknown
-      // role keeps every row, so a unit whose `event/state` has not arrived yet
-      // is never stripped down to the power switch.
-      const slave = this._role() === "slave";
+      // The role is no longer a gate of its own.  Protocol §32 says a follower
+      // answers "not supported" to every 「主机和单机」 command - `ems_mode`,
+      // `power_ctrl`, `output_power`, `phase_output_power` and the whole
+      // `tou_*` family - and an earlier build used that to drop those rows the
+      // moment `system_role` read `slave`.  That took away rows from slaves
+      // whose firmware really does announce the object, and it was the reported
+      // problem in the other direction: a follower page stripped down to the
+      // three maintenance buttons.  Presence of the entity is the better
+      // witness - `discovery_override` keeps a declaration only when the device
+      // announced it live on the current connection, so an entity that exists
+      // means the unit implements the command, whatever its role says.  A slave
+      // that announces nothing now loses the rows because there is nothing to
+      // bind them to, not because of a hard-coded role test.
       /* 多相输出功率 is a **storage** feature.  No grid-tied micro inverter has a
          multi phase output stage - a `1650` / `4160` / `4161` / `4162` never
          publishes `number/<dev>/phase_output_power` and the firmware never
@@ -2657,24 +3049,42 @@ function _hmControlRegister() {
          body, after any user-chosen client prefix.  A serial whose PID is not a
          known inverter is left to the entity test, so a storage unit - and any
          future model - keeps working without a code change. */
-      const showPhase = !slave
-        && !this._isInverter()
+      const showPhase = !this._isInverter()
         && (this._config.show_phase !== undefined
           ? this._config.show_phase !== false
           : this._hasEntity("phase_a_output_power", "number"));
-      const showPowerCtrl = !slave && (this._config.show_power_ctrl !== undefined
+      const showPowerCtrl = this._config.show_power_ctrl !== undefined
         ? this._config.show_power_ctrl !== false
-        : this._hasEntity("power_ctrl", "number"));
-      const showEms = !slave && (this._config.show_ems !== undefined
+        : this._hasEntity("power_ctrl", "number");
+      const showEms = this._config.show_ems !== undefined
         ? this._config.show_ems !== false
-        : this._hasEntity("ems_mode", "select"));
-      const showOutput = !slave && (this._config.show_output !== undefined
+        : this._hasEntity("ems_mode", "select");
+      const showOutput = this._config.show_output !== undefined
         ? this._config.show_output !== false
-        : this._hasEntity("output_power", "number"));
-      const showTou = !slave && (this._config.show_tou !== undefined
+        : this._hasEntity("output_power", "number");
+      const showTou = this._config.show_tou !== undefined
         ? this._config.show_tou !== false
-        : this._hasEntity("tou_plan_status", "sensor"));
+        : this._hasEntity("tou_plan_status", "sensor");
       const showLog = this._config.show_log !== false;
+      /* The three 「维护」 rows - 重启设备 / 恢复出厂 / 重置蓝牙PIN码 - ask
+         whether the entity exists, like every other optional row.
+
+         This integration ships no `button` platform (see `PLATFORMS`), so such
+         an entity can only be Home Assistant's MQTT integration mirroring the
+         firmware's `button/<dev>/<object>/config` discovery object.  The
+         question is therefore "did the device declare it?", and
+         `discovery_override` is what decides which declarations count: a
+         config announced **live on the current connection** is kept and gets an
+         entity, while one the broker only replayed from an earlier connection
+         is withdrawn again.  So the entity exists exactly when the unit really
+         implements the action, and `_hasEntity()` is the right test.
+
+         An earlier build pinned these three to `false` for that same reason and
+         overreached: units that do announce the objects live (measured - the
+         same serial declares none over plain MQTT and all three over MQTTS)
+         lost three working controls.  The pins are only an override now: an
+         explicit `show_reboot: true` / `false` in the dashboard wins, otherwise
+         the entity decides. */
       const showFactoryReset = this._config.show_factory_reset !== undefined
         ? this._config.show_factory_reset !== false
         : this._hasEntity("factory_reset", "button");
@@ -2763,6 +3173,7 @@ function _hmControlRegister() {
         </div>
         ${this._toast === "" ? "" : html`
           <div class="toast ${this._toastError ? "err" : ""}">${this._toast}</div>`}
+        ${this._busyDialog()}
       `;
     }
 
@@ -3224,10 +3635,26 @@ function _hmControlRegister() {
      * timer, which is exactly right - it has no mode to switch away from.
      */
     _timerReady() {
-      const mode = this._emsMode();
-      // No `ems_mode` entity: the device has no EMS mode to gate on.
-      if (!this._hasEntity("ems_mode", "select")) return true;
-      return mode === "mqtt_ctrl";
+      /* Never gated on the EMS mode any more.
+       *
+       * The row used to require `_emsMode() === "mqtt_ctrl"`.  That was sound
+       * while the integration published `hoymiles/<dev>/ems_mode/state` itself
+       * and echoed every command onto it - the entity then followed what the
+       * user had just asked for.  This integration publishes **no** EMS mode
+       * state of its own now, so the select mirrors the firmware's own
+       * `event/state`, and that report is not a usable witness:
+       *   - measured on `RMI-4161A0209FF6` (firmware 01.05.00): it acknowledges
+       *     `mqtt_ctrl` and still reports `general` (see `_emsSub`);
+       *   - the slave units of a micro-inverter group publish no `ems_mode`
+       *     field at all, so the entity reads `unknown`.
+       * Gating on it therefore disabled both 功率控制 and 定时下发 on exactly
+       * the devices where `power_ctrl` does work - and on the `1650` the select
+       * entity was deleted outright, which took the whole row with it.
+       *
+       * `keepalive.py` now applies the same rule in `_async_tick()`, so the UI
+       * and the code that actually sends the value cannot disagree again.
+       */
+      return true;
     }
 
     _timerItem() {
