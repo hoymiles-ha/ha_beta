@@ -11,13 +11,11 @@ import json
 import logging
 import time
 from datetime import timedelta
-from functools import partial
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import (
-    async_call_later,
     async_track_point_in_time,
     async_track_time_interval,
 )
@@ -25,15 +23,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import mqtt_util, region
+from .mqtt_util import async_announce_ha_online
 from .const import (
     AVAILABILITY_STARTUP_GRACE_SECONDS,
     AVAILABILITY_WATCHDOG_SECONDS,
     DOMAIN,
-    EMS_MODE_ACK_TIMEOUT_SECONDS,
-    EMS_MODE_ECHO_GUARD_SECONDS,
     EMS_MODE_GENERAL,
     EMS_MODE_MQTT_CTRL,
-    EMS_MODES,
     PAYLOAD_AVAILABLE,
     PAYLOAD_NOT_AVAILABLE,
     PHASE_POWER_MIN,
@@ -45,6 +41,7 @@ from .const import (
     SOURCE_STALE_SECONDS,
     SRC_ALARM,
     SRC_DEVICE,
+    SRC_EMS_MODE_ACK,
     SRC_EVENT,
     SRC_KEEPALIVE,
     SRC_QUICK,
@@ -57,8 +54,6 @@ from .const import (
     T_AVAILABILITY,
     T_DEVICE_STATE,
     T_EMS_MODE_ACK,
-    T_EMS_MODE_CMD,
-    T_EMS_MODE_STATE,
     T_EVENT_STATE,
     T_PHASE_OUTPUT_POWER_SET,
     T_QUICK_STATE,
@@ -79,6 +74,7 @@ SUBSCRIPTIONS: tuple[tuple[str, str, int], ...] = (
     (SRC_SYSTEM, T_SYSTEM_STATE, 1),
     (SRC_EVENT, T_EVENT_STATE, 1),
     (SRC_ALARM, T_ALARM_STATE, 1),
+    (SRC_EMS_MODE_ACK, T_EMS_MODE_ACK, 1),
     (SRC_TOU_STATUS, T_TOU_STATUS, 1),
     (SRC_TOU_DAY_ACK, T_TOU_DAY_ACK, 1),
     (SRC_TOU_WEEK_ACK, T_TOU_WEEK_ACK, 1),
@@ -157,19 +153,9 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the command topic itself, so values written by the firmware entity or
         # by any other client are picked up too.
         self.phase_output: dict[str, int] = {}
-        # Last EMS mode we published, and when a command was issued.  Both drive
-        # the state topic of the firmware's (otherwise optimistic) select.
-        self._ems_mode_state: str | None = None
-        self._ems_mode_command_time = 0.0
-        # V0.6.9 §9: one in-flight mode command waiting for ``ems_mode/ack``.
-        self._ems_mode_pending: dict[str, Any] | None = None
-        self._ems_mode_pending_cancel: Any = None
-        self._ems_mode_tx_seq = 0
-        self._ems_mode_tx_last: dict[str, Any] | None = None
-        # (mode, monotonic) of a command published by this integration
-        # (service / options flow); its broker echo must not start a second
-        # pending transaction.
-        self._ems_mode_own_command: tuple[str, float] | None = None
+        # Monotonic counter for ems_mode/ack messages, so two identical answers
+        # ("status": 0, "err_msg": "success" repeated) still look different.
+        self._ems_ack_seq: int = 0
         self._unsubscribes: list[Any] = []
         self._last_seen: dict[str, float] = {}
         # When setup finished, so the ``None`` verdict below can expire.
@@ -221,6 +207,11 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the last connection's announcement.  Its ``supported_topics`` contents
         # are not used: this flag records the announcement, nothing else.
         self._connection_announced: bool = False
+        # Monotonic time of the last ``online`` notice this entry published in
+        # answer to an ``attributes`` marker.  The device answers that notice
+        # with a fresh marker, so the guard has to be measured from it; ``None``
+        # until the first one is sent.  See ``_handle_attributes``.
+        self._notice_answered_at: float | None = None
         # Incremented every time the device announces a NEW connection.  The
         # entity gate hangs its one-shot reconciliation off this, so the registry
         # is reconciled once per CONNECTION and never on a timer.
@@ -417,15 +408,17 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def ems_mode(self) -> str | None:
-        """Return the EMS mode the device is believed to be running.
+        """Return the EMS mode the **device** reports it is running.
 
-        ``_ems_mode_state`` is what the select's state topic carries - the last
-        commanded value, refined by whatever the device reports.  It is only
-        ``None`` before the first command or report, which the keep-alive treats
-        as "unknown, do not second guess" rather than "not mqtt_ctrl".
+        Only what the hardware says counts: a command is a request, and an echo
+        of it would report the wish as the fact.  ``None`` means no report has
+        arrived yet, which the keep-alive treats as "unknown, do not second
+        guess" rather than "not mqtt_ctrl".
         """
-        if self._ems_mode_state is not None:
-            return self._ems_mode_state
+        return self._ems_device_mode()
+
+    def _ems_device_mode(self) -> str | None:
+        """Return the EMS mode carried by the device's own state reports."""
         for source in (SRC_SYSTEM, SRC_DEVICE):
             payload = self.data.get(source)
             if not isinstance(payload, dict):
@@ -437,35 +430,8 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def ems_mode_current(self) -> str | None:
-        """The confirmed EMS mode (kept separate from the pending command)."""
+        """The confirmed EMS mode, i.e. what the device reports it runs."""
         return self.ems_mode
-
-    @property
-    def ems_mode_tx(self) -> dict[str, Any]:
-        """The in-flight / last EMS mode command transaction (V0.6.9 §9)."""
-        pending = self._ems_mode_pending
-        if pending is not None:
-            return {
-                "seq": pending["seq"],
-                "state": "pending",
-                "ok": False,
-                "mode": pending["mode"],
-                "previous": pending["previous"],
-                "status": None,
-                "err_msg": None,
-                "timeout_s": EMS_MODE_ACK_TIMEOUT_SECONDS,
-            }
-        if self._ems_mode_tx_last is not None:
-            return dict(self._ems_mode_tx_last)
-        return {
-            "seq": self._ems_mode_tx_seq,
-            "state": "idle",
-            "ok": False,
-            "mode": None,
-            "previous": None,
-            "status": None,
-            "err_msg": None,
-        }
 
     def require_ems_mode(self, mode: str) -> None:
         """Refuse modes HiFlow / HiFlow Pro do not support (V0.6.9 §7/§8)."""
@@ -478,6 +444,30 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             f"{self.device_model or 'HiFlow'} (only general / mqtt_ctrl); "
             "nothing was sent."
         )
+
+    @callback
+    def note_ems_mode_command(self, mode: str, *, source: str = "mqtt") -> None:
+        """Note that a mode command went out; there is nothing to wait for here.
+
+        The shared ``set_ems_mode`` service asks every coordinator for this.  A
+        micro inverter answers on ``ems_mode/ack``, which this integration
+        exposes as its own sensor entity and the Control card turns into the
+        result dialog; Home Assistant keeps no EMS mode of its own, so no
+        transaction is tracked and no future is returned.
+        """
+        _LOGGER.debug(
+            "EMS mode command %s for %s sent (%s); the ack is surfaced by the "
+            "ems_mode/ack sensor",
+            mode,
+            self.dev_id,
+            source,
+        )
+        return None
+
+    @callback
+    def abort_ems_mode_command(self, future: Any = None) -> None:
+        """Nothing was started, so there is nothing to abort."""
+        return None
 
     @property
     def role(self) -> str | None:
@@ -586,22 +576,24 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *stopped* being published fall out of the entity set.
 
         ``_declared`` comes from discovery configs, and those are only published
-        in the connect burst.  Measured on four units, the burst is *not* one
-        block on one side of ``attributes``: ``switch/<dev>/config`` arrives
-        ~0.2 s **before** it and is never re-published afterwards, while
-        ``number`` / ``select`` / ``button`` configs arrive **after** it.  The
-        multi phase output limit (``number/<dev>/phase_output_power``) is the same
-        shape and has no state topic at all, so its discovery object is the only
-        evidence it will ever have.  Clearing ``_declared`` here therefore erased
-        a capability the device does publish and never repeated, and the entity
-        gate then deleted the three phase numbers after the settle window -
+        in the connect burst - but they are all published *after* ``attributes``,
+        in the live firmware log: ``attributes`` first, ``switch/<dev>/config``
+        ~0.1 s later, then ``number`` / ``select`` / ``button`` within ~1.5 s.
+        The multi phase output limit (``number/<dev>/phase_output_power``) has the
+        same shape and has no state topic at all, so its discovery object is the
+        only evidence it will ever have.  Clearing ``_declared`` here therefore
+        erased a capability the device does publish and never repeated, and the
+        entity gate then deleted the three phase numbers after the settle window -
         which destroys their long-term statistics irrecoverably.
 
         So a live discovery config counts as this connection's declaration
-        wherever it lands in the burst.  What actually stops a pre-``attributes``
-        object from being shown is the *retained config* being pruned off the
-        broker - see ``FirmwareDiscoveryPatcher._on_attributes_message``, which
-        resets the keep-set on exactly this marker.
+        wherever it lands in the burst.  What empties the page on a new connection
+        is the retained config being withdrawn at the marker - see
+        :meth:`FirmwareDiscoveryPatcher._async_reset_control_page`, which clears
+        every Control object on a live ``attributes`` and lets only what the
+        device publishes afterwards rebuild it.  ``switch/<dev>`` is included in
+        that clear, and the firmware re-declares it right after the marker, so
+        the row comes back like the rest.
         """
         self.session += 1
         self._observed.clear()
@@ -1042,22 +1034,78 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # the rest as each topic arrives.
             self._capabilities_ready.set()
 
-            # Answer with the online notice: the firmware reads ``online`` on
-            # ``homeassistant/status`` as "rebuild your discovery payloads and
-            # re-publish your whole topic set".  That round trip is what makes
-            # this design work - the set was just cleared, so the entities that
-            # come back are exactly the ones the device re-declares by
-            # publishing.
+            # Answer the announcement with ``homeassistant/status = online``.
             #
-            # Only on a live copy.  The retained replay the broker hands us at
-            # subscribe time is not a connection, and answering it would restart
-            # the burst on every Home Assistant start - including for a unit that
-            # is not even talking to us.  Published as a task so the MQTT
-            # callback never blocks on the outbound publish, and deliberately
-            # un-awaited: ``async_announce_ha_online`` swallows its own errors.
-            self.hass.async_create_task(
-                mqtt_util.async_announce_ha_online(self.hass, self.dev_id),
-                f"hoymiles announce HA online for {self.dev_id}",
+            # This is the single message that makes the Control page exist at
+            # all, and withholding it is what left 功率控制 / 定时下发 / EMS 模式
+            # permanently gone.  Measured on MI-1650A028FC0A and
+            # MI-4161AA391C3E: the configuration this marker itself triggers
+            # (``_begin_connection`` here, ``_async_reset_control_page`` in
+            # ``discovery_override``) empties every Control object - switch,
+            # power_ctrl, output_power, ems_mode and the three buttons - and the
+            # firmware then publishes **none** of them on its own.  It only
+            # rebuilds its whole discovery set after it reads ``online`` on this
+            # topic; publishing that by hand made every object reappear within
+            # ~1 s, and the rows came back on the next render.
+            #
+            # So the sequence is: attributes arrives -> we withdraw the page ->
+            # the notice asks the device to re-declare -> the device answers with
+            # its full set -> the page fills up again.  Without the middle step
+            # the device has no reason to say anything at all after its initial
+            # ``event/state``, and the page stays empty until the next restart.
+            #
+            # Verified on a real unit that the answer is answered: the device
+            # replies to ``online`` with a **fresh live ``attributes``** plus its
+            # whole burst.  Answering *that* marker again would loop
+            # (attributes -> online -> attributes -> ...), each round bumping
+            # ``session`` and making ``entity_gate`` rebuild every entity.
+            #
+            # So a marker that lands inside ``NOTICE_ANSWER_GUARD_SECONDS`` of a
+            # notice *this* code sent is the device answering it and gets no
+            # answer - it is already publishing its burst.  The window is
+            # measured from our own answering notice, never from the
+            # installation-wide start-up notice in ``inverter/__init__.py``:
+            # that one goes out when Home Assistant boots while the device may
+            # connect many seconds later (6.3 s measured), so gating on it
+            # suppressed the very answer that refills the page.
+            now = time.monotonic()
+            if self._notice_answered_at is None or (
+                now - self._notice_answered_at
+                >= mqtt_util.NOTICE_ANSWER_GUARD_SECONDS
+            ):
+                self._notice_answered_at = now
+                self.hass.async_create_task(
+                    self._async_announce_ha_online(),
+                    f"hoymiles answer the attributes announcement of {self.dev_id}",
+                )
+            else:
+                _LOGGER.debug(
+                    "Not answering the announcement of %s again: it answers the "
+                    "notice this entry sent %.1fs ago",
+                    self.dev_id,
+                    now - self._notice_answered_at,
+                )
+
+    async def _async_announce_ha_online(self) -> None:
+        """Publish ``online`` so the device re-declares its discovery objects.
+
+        ``force`` on purpose: the installation-wide start-up notice is published
+        by ``inverter/__init__.py`` seconds or minutes before the unit connects,
+        and the debounce in ``mqtt_util`` would otherwise treat this answer as a
+        duplicate of that one and drop it - measured, which is exactly why the
+        first deploy still left the Control page empty.  The loop guard is the
+        coordinator's own ``_notice_answered_at`` window instead.
+
+        Never raises: a device that sleeps through this notice is retried on the
+        next connection, and nothing about entity creation depends on it.
+        """
+        try:
+            await async_announce_ha_online(self.hass, self.dev_id, force=True)
+        except Exception:  # noqa: BLE001 - never break the coordinator on a publish
+            _LOGGER.debug(
+                "Unable to answer the connection announcement of %s",
+                self.dev_id,
+                exc_info=True,
             )
 
     async def async_setup(self) -> None:
@@ -1096,27 +1144,6 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         )
 
-        # Likewise for the EMS mode: the select's own state topic is fed from
-        # here, so a command must be echoed no matter who sent it.
-        self._unsubscribes.append(
-            await mqtt_util.mqtt.async_subscribe(
-                self.hass,
-                mqtt_util.topic(T_EMS_MODE_CMD, self.dev_id),
-                self._handle_ems_mode_command,
-                1,
-            )
-        )
-
-        # Protocol V0.6.9 §9: the device answers every mode command here.
-        self._unsubscribes.append(
-            await mqtt_util.mqtt.async_subscribe(
-                self.hass,
-                mqtt_util.topic(T_EMS_MODE_ACK, self.dev_id),
-                self._handle_ems_mode_ack,
-                1,
-            )
-        )
-
         self._unsubscribes.append(
             async_track_time_interval(
                 self.hass,
@@ -1134,7 +1161,6 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_shutdown(self) -> None:
         """Cancel all subscriptions and leave a usable retained state."""
-        self._cancel_ems_mode_pending()
         for unsub in self._unsubscribes:
             unsub()
         self._unsubscribes.clear()
@@ -1240,277 +1266,24 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(dict(self.data))
 
     # ------------------------------------------------------------------
-    # EMS mode select state (protocol §3 / §12)
+    # EMS mode (protocol §3 / §12)
     # ------------------------------------------------------------------
-    @callback
-    def _clear_ems_mode_pending_timer(self) -> None:
-        cancel = self._ems_mode_pending_cancel
-        self._ems_mode_pending_cancel = None
-        if cancel is not None:
-            try:
-                cancel()
-            except Exception:  # noqa: BLE001 - timer may already be gone
-                pass
-
-    @callback
-    def _finish_ems_mode_tx(
-        self,
-        pending: dict[str, Any],
-        *,
-        state: str,
-        status: int | None,
-        err_msg: str,
-    ) -> dict[str, Any]:
-        if self._ems_mode_pending is pending:
-            self._ems_mode_pending = None
-        self._clear_ems_mode_pending_timer()
-        result = {
-            "seq": pending["seq"],
-            "state": state,
-            "ok": state == "ok",
-            "mode": pending["mode"],
-            "previous": pending["previous"],
-            "status": status,
-            "err_msg": err_msg,
-            "timeout": state == "timeout",
-            "at": dt_util.utcnow().isoformat(),
-        }
-        self._ems_mode_tx_last = result
-        future = pending.get("future")
-        if isinstance(future, asyncio.Future) and not future.done():
-            future.set_result(dict(result))
-        return result
-
-    @callback
-    def _cancel_ems_mode_pending(self) -> None:
-        pending = self._ems_mode_pending
-        if pending is None:
-            self._clear_ems_mode_pending_timer()
-            return
-        self._finish_ems_mode_tx(
-            pending,
-            state="error",
-            status=None,
-            err_msg="cancelled",
-        )
-
-    @callback
-    def abort_ems_mode_command(self, future: asyncio.Future[dict[str, Any]] | None = None) -> None:
-        pending = self._ems_mode_pending
-        if pending is None:
-            return
-        if future is not None and pending.get("future") is not future:
-            return
-        self._finish_ems_mode_tx(
-            pending,
-            state="error",
-            status=None,
-            err_msg="publish failed",
-        )
-
-    @callback
-    def note_ems_mode_command(
-        self,
-        mode: str,
-        *,
-        source: str = "mqtt",
-    ) -> asyncio.Future[dict[str, Any]] | None:
-        """Start waiting for ``ems_mode/ack`` for one command (V0.6.9 §9)."""
-        if mode not in EMS_MODES:
-            return None
-        if source != "mqtt":
-            self._ems_mode_own_command = (mode, time.monotonic())
-        pending = self._ems_mode_pending
-        if pending is not None and pending.get("mode") == mode:
-            return pending.get("future")
-        if pending is not None:
-            self._finish_ems_mode_tx(
-                pending,
-                state="error",
-                status=None,
-                err_msg="superseded by a newer mode command",
-            )
-            _LOGGER.info(
-                "EMS mode command %s for %s superseded before acknowledgement",
-                pending["mode"],
-                self.dev_id,
-            )
-        previous = self.ems_mode
-        self._ems_mode_tx_seq += 1
-        seq = self._ems_mode_tx_seq
-        future: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
-        self._ems_mode_pending = {
-            "seq": seq,
-            "mode": mode,
-            "previous": previous,
-            "started": time.monotonic(),
-            "source": source,
-            "future": future,
-        }
-        self._ems_mode_command_time = time.monotonic()
-        self._ems_mode_pending_cancel = async_call_later(
-            self.hass,
-            EMS_MODE_ACK_TIMEOUT_SECONDS,
-            partial(self._ems_mode_ack_timeout, seq),
-        )
-        _LOGGER.debug(
-            "EMS mode command %s for %s sent (%s); waiting %s s for ack",
-            mode,
-            self.dev_id,
-            source,
-            EMS_MODE_ACK_TIMEOUT_SECONDS,
-        )
-        return future
-
-    async def _ems_mode_ack_timeout(self, seq: int, _now: Any = None) -> None:
-        """Timeout callback; runs on the event loop like the ack path."""
-        pending = self._ems_mode_pending
-        if pending is None or pending.get("seq") != seq:
-            return
-        self._ems_mode_pending_cancel = None
-        target = pending["mode"]
-        # No answer is not a rejection: keep the requested mode selected.
-        self._ems_mode_state = target
-        self._finish_ems_mode_tx(
-            pending,
-            state="timeout",
-            status=None,
-            err_msg="",
-        )
-        _LOGGER.warning(
-            "EMS mode command %s for %s timed out after %s s without ems_mode/ack; "
-            "keeping the requested mode",
-            target,
-            self.dev_id,
-            EMS_MODE_ACK_TIMEOUT_SECONDS,
-        )
-        await self._async_publish_ems_mode_state(target)
-
-    @callback
-    def _handle_ems_mode_command(self, msg: Any) -> None:
-        """Observe a commanded EMS mode; the ack decides the outcome."""
-        text = mqtt_util.payload_to_text(msg.payload)
-        if text is None:
-            return
-        if getattr(msg, "retain", False):
-            _LOGGER.debug(
-                "Ignoring retained EMS mode command %r for %s", text, self.dev_id
-            )
-            return
-
-        mode = text.strip('"')
-        if mode not in EMS_MODES:
-            return
-
-        own = self._ems_mode_own_command
-        if own is not None and own[0] == mode and time.monotonic() - own[1] < 5.0:
-            _LOGGER.debug(
-                "Ignoring own EMS mode command echo %r for %s", mode, self.dev_id
-            )
-            return
-
-        self.note_ems_mode_command(mode, source="mqtt")
-
-    @callback
-    def _handle_ems_mode_ack(self, msg: Any) -> None:
-        """Apply the device's answer to the in-flight mode command (§9)."""
-        if getattr(msg, "retain", False):
-            _LOGGER.debug("Ignoring retained EMS mode ack for %s", self.dev_id)
-            return
-        text = mqtt_util.payload_to_text(msg.payload)
-        if text is None:
-            return
-        try:
-            payload = json.loads(text)
-        except (TypeError, ValueError):
-            _LOGGER.warning(
-                "Ignoring non-JSON EMS mode ack for %s: %s", self.dev_id, text
-            )
-            return
-        if not isinstance(payload, dict):
-            return
-        try:
-            status = int(payload.get("status"))
-        except (TypeError, ValueError):
-            _LOGGER.warning(
-                "Ignoring EMS mode ack without a numeric status for %s: %s",
-                self.dev_id,
-                text,
-            )
-            return
-        err_msg = payload.get("err_msg")
-        err_msg = "" if err_msg is None else str(err_msg)
-
-        pending = self._ems_mode_pending
-        if pending is None:
-            _LOGGER.debug(
-                "EMS mode ack for %s with no pending command: status=%s err_msg=%s",
-                self.dev_id,
-                status,
-                err_msg,
-            )
-            return
-
-        target = pending["mode"]
-        if status == 0:
-            self._ems_mode_state = target
-            self._finish_ems_mode_tx(
-                pending,
-                state="ok",
-                status=status,
-                err_msg=err_msg or "success",
-            )
-            _LOGGER.info(
-                "EMS mode command %s for %s acknowledged (status=0)", target, self.dev_id
-            )
-            self.hass.async_create_task(self._async_publish_ems_mode_state(target))
-            return
-
-        # Explicit rejection: keep the previously confirmed mode and report
-        # the device's message.  No rollback command is published.
-        self._finish_ems_mode_tx(
-            pending,
-            state="error",
-            status=status,
-            err_msg=err_msg or f"status {status}",
-        )
-        _LOGGER.warning(
-            "EMS mode command %s for %s rejected by device: status=%s err_msg=%s; "
-            "keeping %s",
-            target,
-            self.dev_id,
-            status,
-            err_msg,
-            pending["previous"],
-        )
-
-    async def _async_sync_ems_mode_state(self, mode: str) -> None:
-        """Follow the mode the device actually reports in system/state."""
-        if mode not in EMS_MODES or mode == self._ems_mode_state:
-            return
-
-        # A ``system/state`` tick landing right after a command can still carry
-        # the previous mode; waiting for the next one avoids a flip back.
-        if (
-            time.monotonic() - self._ems_mode_command_time
-        ) < EMS_MODE_ECHO_GUARD_SECONDS:
-            return
-
-        await self._async_publish_ems_mode_state(mode)
-
-    async def _async_publish_ems_mode_state(self, mode: str) -> None:
-        """Publish the EMS mode, retained so it survives a HA restart."""
-        self._ems_mode_state = mode
-        try:
-            await mqtt_util.async_publish(
-                self.hass,
-                mqtt_util.topic(T_EMS_MODE_STATE, self.dev_id),
-                mode,
-                qos=1,
-                retain=True,
-            )
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Unable to publish the EMS mode state", exc_info=True)
+    # This integration publishes **no** EMS mode state of its own any more.
+    #
+    # It used to echo every command onto ``hoymiles/<dev>/ems_mode/state`` and
+    # point the firmware select's discovery at that topic, because the old
+    # firmware shipped no state topic at all.  Current firmware declares
+    # ``state_topic: homeassistant/sensor/<dev>/event/state`` together with
+    # ``value_template: {{ value_json.ems_mode }}``, so the select is fed by the
+    # device's own report and the echo is dead weight: it made the select show
+    # a mode the hardware had not accepted, and every gate that asked "is the
+    # mode mqtt_ctrl?" answered ``True`` on our own optimistic value while the
+    # unit was still running ``general``.
+    #
+    # The answer to a command (``ems_mode/ack``) is still subscribed and still
+    # stamped with ``seq`` / ``received_at`` in ``_make_handler`` so the ack
+    # sensor can tell one identical answer from the next; nothing is derived
+    # from it here.
 
     # ------------------------------------------------------------------
     # availability internals
@@ -1624,6 +1397,17 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not isinstance(payload, dict):
                 return
 
+            if key == SRC_EMS_MODE_ACK:
+                # The ack repeats the exact same payload on every successful
+                # command, which would leave both the sensor state and its
+                # attributes unchanged - indistinguishable from "no new answer"
+                # in the card.  A counter plus a wall clock stamp makes every
+                # answer its own event.
+                self._ems_ack_seq += 1
+                payload = dict(payload)
+                payload["seq"] = self._ems_ack_seq
+                payload["received_at"] = time.time()
+
             if key in SOURCE_STALE_SECONDS:
                 self._last_seen[key] = time.monotonic()
 
@@ -1652,13 +1436,5 @@ class HoymilesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # watchdog is responsible for the opposite direction.
             if key in SOURCE_STALE_SECONDS and self._available is not True:
                 self.hass.async_create_task(self._async_publish_availability(True))
-
-            # Both report carriers can carry the running EMS mode: a storage
-            # unit puts it in ``system/state``, a micro inverter (which has no
-            # ``system/state`` at all) puts it in ``device/state``.
-            if key in (SRC_SYSTEM, SRC_DEVICE):
-                mode = payload.get("ems_mode")
-                if isinstance(mode, str):
-                    self.hass.async_create_task(self._async_sync_ems_mode_state(mode))
 
         return _handler

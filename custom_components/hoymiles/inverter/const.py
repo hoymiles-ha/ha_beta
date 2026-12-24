@@ -94,6 +94,19 @@ REGION_CHOICES: Final = (
 
 PLATFORMS: Final = ["sensor", "binary_sensor", "number"]
 
+# Family prefixes a serial body can be registered under.
+#
+# ``dev_id`` is ``<prefix>-<SN>`` and the prefix is a **client** setting, not a
+# hardware fact, so the same physical unit can end up with retained discovery
+# configs under more than one of these.  Measured: a micro inverter whose entry
+# says ``MSA-4162A0211FDE`` also carried a complete ``RMI-4162A0211FDE`` set on
+# the broker (``switch``, ``attributes``, ``event/state`` and all three
+# ``button`` objects), which recreated four dead entities on every start.
+#
+# ``discovery_override._legacy_node_ids`` derives the variants from this table,
+# matching on the **serial body** only, so it can never reach another device.
+NODE_PREFIXES: Final = ("RMI", "MSA", "MI")
+
 # ---------------------------------------------------------------------------
 # Topic templates (device -> HA state, HA -> device command)
 # ---------------------------------------------------------------------------
@@ -113,6 +126,8 @@ T_ATTRIBUTES: Final = "homeassistant/sensor/{dev_id}/attributes"
 T_EVENT_STATE: Final = "homeassistant/sensor/{dev_id}/event/state"
 
 T_EMS_MODE_CMD: Final = "homeassistant/select/{dev_id}/ems_mode/command"
+# Answer the device publishes after an EMS mode command (qos 1, not retained).
+# ``{"status": 0, "err_msg": "success"}`` - see ``EMS_MODE_ACK_STATUS`` below.
 T_EMS_MODE_ACK: Final = "homeassistant/select/{dev_id}/ems_mode/ack"
 T_SWITCH_SET: Final = "homeassistant/switch/{dev_id}/set"
 T_REBOOT: Final = "homeassistant/button/{dev_id}/reboot/trigger"
@@ -192,16 +207,6 @@ PAYLOAD_NOT_AVAILABLE: Final = "offline"
 # turns a reconnect into a full re-registration.
 T_HA_STATUS: Final = "homeassistant/status"
 
-# State topic owned by the integration for the EMS mode select.  The firmware
-# select has no state_topic of its own, so it would read "unknown" after every
-# HA restart.  This topic carries the last commanded value (retained) and is
-# refined by the mode the device reports in ``system/state``.
-#
-# It cannot point at ``system/state`` directly: that topic is only pushed every
-# 5 minutes, and the bundled TOU card gates its UI on the select state, so a
-# freshly issued command would take up to 5 minutes to show up.
-T_EMS_MODE_STATE: Final = "hoymiles/{dev_id}/ems_mode/state"
-
 # Running state of the power-control keep-alive (see keepalive.py), retained so
 # a dashboard reload reads the truth instead of guessing from a local timer.
 T_POWER_CTRL_KEEPALIVE: Final = "hoymiles/{dev_id}/power_ctrl/keepalive"
@@ -256,6 +261,8 @@ SRC_SYSTEM: Final = "system"
 SRC_TOU_STATUS: Final = "tou_status"
 SRC_TOU_DAY_ACK: Final = "tou_day_ack"
 SRC_TOU_WEEK_ACK: Final = "tou_week_ack"
+# Answer to an ``ems_mode/command`` (not retained, only published on demand).
+SRC_EMS_MODE_ACK: Final = "ems_mode_ack"
 SRC_ALARM: Final = "alarm"
 # Integration-owned, not a device topic: the running state of the power-control
 # keep-alive, so an entity can expose it to dashboards and automations.
@@ -418,16 +425,6 @@ def model_from_dev_id(dev_id: str) -> str | None:
 # between 60 and 75 seconds after its last message instead of up to 90.
 AVAILABILITY_WATCHDOG_SECONDS: Final = 15
 
-# A ``system/state`` report arriving right after an EMS mode command may still
-# carry the previous mode (the topic is only pushed every 5 minutes).  Such
-# reports are ignored for this long so the select does not flip back.
-EMS_MODE_ECHO_GUARD_SECONDS: Final = 30
-
-# Protocol V0.6.9 §9: every EMS mode command is answered on
-# ``ems_mode/ack``.  Status 0 (or no answer within this window) keeps the
-# requested mode; an explicit non-zero status reverts to the previous one.
-EMS_MODE_ACK_TIMEOUT_SECONDS: Final = 10
-
 # One minute without a per-second ``quick/state`` frame means the device is not
 # talking to the broker any more.
 QUICK_STALE_SECONDS: Final = 60
@@ -474,6 +471,15 @@ TOU_WEEK_ACK_STATUS: Final = {
     4: "day_idx out of range",
     5: "day_idx not configured",
     6: "tou_plan not set",
+}
+
+# EMS mode ack status codes (answer to ``ems_mode/command``).
+EMS_MODE_ACK_STATUS: Final = {
+    0: "success",
+    1: "general configuration error",
+    2: "bluetooth micro inverter in system, mode not supported",
+    3: "master/slave role mismatch, mode not supported",
+    4: "another meter already exists in the system",
 }
 
 # ---------------------------------------------------------------------------

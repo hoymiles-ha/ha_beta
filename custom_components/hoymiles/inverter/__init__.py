@@ -33,7 +33,6 @@ from .const import (
     FRONTEND_IMAGES,
     FRONTEND_URL,
     PLATFORMS,
-    ROLE_MASTER,
 )
 from .coordinator import HoymilesCoordinator
 from .discovery_override import FirmwareDiscoveryPatcher
@@ -119,24 +118,33 @@ async def async_setup_inverter_entry(
     )
     _maybe_prune()
 
-    # 「HA 上线」has exactly two triggers now:
+    # 「HA 上线」has three triggers now:
     #
     #   1. Home Assistant finishing its own start-up - installation-wide, once,
-    #      regardless of which device or how many entities there are, and
+    #      regardless of which device or how many entities there are,
     #   2. this device getting entities here for the very first time, when that
     #      happens *after* Home Assistant is already running (a new entry, or a
-    #      re-added one).
+    #      re-added one), and
+    #   3. every reconnection: ``coordinator._handle_attributes`` answers the
+    #      device's live ``attributes`` announcement with a notice.
     #
-    # A plain reconnect, an options reload or a second setup of an already known
-    # device sends nothing.  What keeps the entity set in step with the device is
-    # not this notice but the ``attributes`` handshake: every time the unit links
-    # up it announces itself there, and ``_handle_attributes`` answers *that*
-    # with the notice, which is what makes the firmware re-declare its topic set
-    # for the new connection.  Repeating it on every reload only cost the unit a
-    # needless full re-registration.
+    # Trigger 3 is not cosmetic and is not the flicker loop this comment block
+    # used to warn about.  Measured on MI-1650A028FC0A and MI-4161AA391C3E: the
+    # ``attributes`` marker makes ``discovery_override`` withdraw every Control
+    # object (switch, power_ctrl, output_power, ems_mode, three buttons), and the
+    # firmware then publishes none of them by itself - it only rebuilds its
+    # discovery set once it reads ``homeassistant/status = online``.  With the
+    # notice withheld, 功率控制 / 定时下发 / EMS 模式 stayed gone from the Control
+    # page until the next Home Assistant restart.  Publishing the notice by hand
+    # brought them all back within about a second.
     #
-    # Both subscriptions above are already in place, so the device's answer lands
-    # on a listener instead of bouncing off an unsubscribed topic.
+    # The attributes -> online -> attributes loop is prevented where the answer is
+    # sent, in ``coordinator._handle_attributes``: the notice is published with
+    # ``force=True`` (the installation-wide 30 s debounce in ``mqtt_util`` would
+    # otherwise swallow this answer, measured: the start-up notice left 6.3 s
+    # before the device announced itself, and the answer was dropped) and the
+    # loop is guarded by that coordinator's own ``_notice_answered_at`` window,
+    # which is short precisely because the device replies within 0.1 s.
     first_entities = not _device_has_entities(hass, dev_id)
 
     if hass.is_running:
@@ -257,36 +265,53 @@ def _async_track_role(
     adds no traffic.  The listener is removed with the config entry, and the last
     applied role is remembered in ``lovelace`` - so this is normally a no-op.
 
-    A promotion to ``master`` also re-sends the online notice.  The role is what
-    decides which discovery objects the firmware publishes at all (``power_ctrl``,
-    ``output_power`` and the phase objects are master-only), so a unit that has
-    just been promoted has topics it did not have a minute ago - and nothing it
-    publishes on its own tells it to register them.  ``homeassistant/status =
-    online`` is exactly that request, and it is the same notice
-    ``HoymilesCoordinator._handle_attributes`` sends on every reconnect.
+    A promotion to ``master`` does NOT publish the online notice.  The notice is
+    reserved for the two installation-level triggers in
+    ``async_setup_inverter_entry``; a role change arrives on a device topic and
+    therefore must not produce one.
 
     The whole body is guarded: a Lovelace internals change must never be able to
     raise inside a coordinator callback, which would be logged against the
     integration on every single MQTT message.
     """
-    last: list[Any] = [coordinator.role]
+    # ``_UNSEEN`` marks "no role has been applied yet", and it is deliberately
+    # *not* seeded with ``coordinator.role``.  Seeding it with the current value
+    # loses the only notification that matters when the role is already known at
+    # registration time: ``event/state`` is retained, so the broker may replay
+    # it while ``async_ensure_dashboard`` is still awaiting, and the role the
+    # dashboard was built with was the ``None`` captured *before* that replay.
+    # The listener would then start at ``slave``, never observe a change, and
+    # never hide the System view - which is exactly what happened on a unit
+    # joined to a storage master, where the extra traffic made the replay land
+    # inside that window every time.
+    #
+    # With the sentinel, the first role the coordinator can name is always
+    # applied, whatever its value and however it arrived.  ``None`` (still not
+    # heard from) is applied too and is a no-op inside ``_async_sync_role``, so
+    # a later real value still counts as one more change.
+    _UNSEEN: Any = object()
+    last: list[Any] = [_UNSEEN]
 
     @callback
     def _apply() -> None:
         try:
             role = coordinator.role
+            if role is None and last[0] is _UNSEEN:
+                # Nothing heard from yet.  Stay unseen rather than recording
+                # ``None``, so the first real value is still a change.
+                return
             if role == last[0]:
                 return
             last[0] = role
             hass.async_create_task(lovelace.async_sync_role(hass, dev_id, role))
-            if role == ROLE_MASTER:
-                hass.async_create_task(
-                    async_announce_ha_online(hass, dev_id, force=True)
-                )
         except Exception:  # noqa: BLE001 - never break the state update
             _LOGGER.debug("Role listener failed for %s", dev_id, exc_info=True)
 
     entry.async_on_unload(coordinator.async_add_listener(_apply))
+    # The role may already be known - it usually is, because ``event/state`` is
+    # retained - and in that case no listener ever fires for it.  Apply the
+    # current value once, now, so the gate is correct on the first setup too.
+    _apply()
 
 
 async def async_unload_inverter_entry(
